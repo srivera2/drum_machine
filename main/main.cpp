@@ -28,9 +28,18 @@
 #include "tft_driver.h"
 #include "product_pins.h"
 #include "sd_card.h"
-#include "ext_i2c.h"
-#include "pcf8575.h"
-#include "ads1115.h"
+#include "audio.h"
+#include "panel.h"
+#include "sequencer.h"
+#include "io_calibrate.h"
+#include "esp_random.h"
+#include "esp_heap_caps.h"
+#include <dirent.h>
+#include <strings.h>
+#include <string.h>
+#include <string>
+#include <vector>
+#include <utility>
 
 
 static const char *TAG = "main";
@@ -130,128 +139,211 @@ extern "C" {
 }
 
 // ---------------------------------------------------------------------------
-// Button test: 8 buttons on PCF8575 P00-P07, active low (pressed = 0).
+// Drum machine: 16 pads with one sound each, a 16-step sequencer, three modes.
+//   Accessory 1  sound select: a pad picks (and previews) the sound to edit
+//   Accessory 2  sequencer:    a pad toggles that step for the chosen sound
+//   Accessory 3  live:         pads play their sounds over the running sequence
+//   Accessory 4  play / stop
 // ---------------------------------------------------------------------------
-#define NUM_BUTTONS        8
-#define BUTTON_POLL_MS     2    // needs CONFIG_FREERTOS_HZ=1000 to actually be 2 ms
-#define BUTTON_RELEASE_MS  20   // must read released this long before it can trigger again
-#define BUTTON_UI_MS       20   // how often the screen picks up button state
-#define BUTTON_FLASH_MS    100  // minimum time an LED stays lit per hit, so short taps are visible
-#define BUTTON_TASK_PRIO   5    // above LVGL / app tasks so screen work can't delay polling
+#define NUM_PADS        PANEL_NUM_PADS
+#define PAD_GAIN        255
+#define UI_PERIOD_MS    30
 
-// 8-position switch on the second expander, P10-P17 (common to GND: the
-// selected position reads 0, all others 1).
-#define SWITCH_POLL_DIV      5   // read every 5th button poll = every 10 ms
-#define SWITCH_STABLE_READS  2   // same single position this many reads in a row (~20 ms)
+enum app_mode_t { MODE_SOUND_SELECT, MODE_SEQUENCER, MODE_LIVE, NUM_MODES };
 
-// 4 pots on the ADS1115, AIN0-AIN3. Not timing critical: own low-priority task.
-#define NUM_POTS             4
-#define POT_PERIOD_MS        10    // pause between sweeps (a sweep of 4 takes ~10 ms)
-#define POT_TASK_PRIO        2     // below the button poller
-#define POT_FULL_SCALE_MV    3300  // pot supply voltage = 100%
+// Written only by the panel task (on_button), read by the UI.
+static volatile int s_mode = MODE_SEQUENCER;
+static volatile int s_sound = 0;            // selected sound = the sequencer track being edited
 
-static pcf8575_handle_t s_exp_buttons = NULL;
-static pcf8575_handle_t s_exp_switch = NULL;
-static ads1115_handle_t s_adc = NULL;
-static volatile int8_t s_switch_pos = -1;   // debounced position 0-7, -1 = not known yet
-static volatile int s_pot_mv[NUM_POTS];      // latest reading per pot, millivolts
-static volatile uint32_t s_pot_errors = 0;
+// Sounds: a random batch of WAVs from SAMPLE_DIR, one per pad.
+#define SAMPLE_DIR          SD_MOUNT_POINT "/SR-16"
+#define SAMPLE_SCAN_DEPTH   3       // how many levels of subfolders to search
+static int s_pad_slot[NUM_PADS];            // audio slot per pad, -1 = none
+static std::string s_pad_name[NUM_PADS];    // sample name per pad
+static int s_kit_loaded = 0;
 
-static lv_obj_t *s_btn_label = NULL;
-static lv_obj_t *s_pos_label = NULL;
-static lv_obj_t *s_pot_bar[NUM_POTS];
-static lv_obj_t *s_pot_value[NUM_POTS];
-static lv_obj_t *s_btn_led[NUM_BUTTONS];
-static lv_obj_t *s_btn_count[NUM_BUTTONS];
-
-// Poll task -> UI. The poll task never touches LVGL or the log, so neither a
-// slow screen redraw nor a blocked USB console can make it miss a hit.
-static QueueHandle_t s_btn_events = NULL;   // uint8_t button index, one per hit
-static volatile uint8_t s_btn_held = 0;     // debounced: bit i set = button i held
-
-// Written only by the poll task, read by the UI and the stats logger.
-static struct {
-    volatile uint32_t hits[NUM_BUTTONS];         // debounced hits
-    volatile uint32_t raw_lows[NUM_BUTTONS];     // raw high->low transitions (includes bounce)
-    volatile uint32_t min_press_us[NUM_BUTTONS]; // shortest hit -> release time
-    volatile uint32_t max_gap_us;                // longest time between two polls
-    volatile uint32_t read_errors;
-} s_stats;
-
-static void button_ui_timer_cb(lv_timer_t *timer);
-
-#define LED_OFF_COLOR  lv_palette_darken(LV_PALETTE_GREY, 3)
-#define LED_ON_COLOR   lv_palette_main(LV_PALETTE_GREEN)
-
-// Left half holds the text, right half the pot bars.
-#define LEFT_X        (-(LV_HOR_RES / 4))   // TOP_MID x-offset that centers in the left half
-#define BTN_LABEL_Y   26      // "Button N"
-#define POS_LABEL_Y   62      // "Position N"
-
-static int pot_permille(int mv)
+static bool is_wav_name(const char *name)
 {
-    int p = mv * 1000 / POT_FULL_SCALE_MV;
-    return p < 0 ? 0 : (p > 1000 ? 1000 : p);
+    size_t n = strlen(name);
+    // Skip hidden files, incl. macOS "._name.wav" metadata files that aren't real WAVs.
+    return name[0] != '.' && n > 4 && strcasecmp(name + n - 4, ".wav") == 0;
 }
 
-static void label_set_error(lv_obj_t *label, const char *what, esp_err_t err)
+static void find_wavs(const std::string &dir, int depth, std::vector<std::string> &out)
 {
-    lv_obj_set_style_text_font(label, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(label, lv_palette_main(LV_PALETTE_RED), 0);
-    lv_label_set_text_fmt(label, "%s not found (%s)", what, esp_err_to_name(err));
-}
-
-// Right half: 4 vertical bars (one per pot) with a % readout under each.
-static void pot_panel_create(lv_obj_t *scr, esp_err_t adc_result)
-{
-    if (adc_result != ESP_OK) {
-        lv_obj_t *err = lv_label_create(scr);
-        lv_obj_set_width(err, LV_HOR_RES / 2 - 8);
-        lv_label_set_long_mode(err, LV_LABEL_LONG_WRAP);
-        label_set_error(err, "ADC", adc_result);
-        lv_obj_align(err, LV_ALIGN_TOP_RIGHT, -4, BTN_LABEL_Y);
+    DIR *d = opendir(dir.c_str());
+    if (!d) {
         return;
     }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+        std::string path = dir + "/" + e->d_name;
+        if (e->d_type == DT_DIR) {
+            if (depth > 0) {
+                find_wavs(path, depth - 1, out);
+            }
+        } else if (is_wav_name(e->d_name)) {
+            out.push_back(path);
+        }
+    }
+    closedir(d);
+}
 
-    lv_obj_t *panel = lv_obj_create(scr);
-    lv_obj_remove_style_all(panel);
-    lv_obj_set_size(panel, LV_HOR_RES / 2, LV_SIZE_CONTENT);
-    lv_obj_align(panel, LV_ALIGN_TOP_RIGHT, 0, 24);
-    lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(panel, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER);
-    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+// Pick random WAVs from SAMPLE_DIR and load one per pad. Files the loader
+// rejects (too long, odd format) are skipped. If the folder has fewer usable
+// files than pads, they're repeated across the remaining pads.
+static void load_random_kit(void)
+{
+    std::vector<std::string> files;
+    find_wavs(SAMPLE_DIR, SAMPLE_SCAN_DEPTH, files);
+    ESP_LOGI(TAG, "Found %u WAV file(s) under %s", (unsigned)files.size(), SAMPLE_DIR);
+    if (files.empty()) {
+        // Show what *is* there, so a misnamed folder or file layout is obvious.
+        const char *dirs[] = {SD_MOUNT_POINT, SAMPLE_DIR};
+        for (const char *dir : dirs) {
+            DIR *d = opendir(dir);
+            ESP_LOGW(TAG, "Contents of %s%s", dir, d ? ":" : " (can't open)");
+            if (!d) {
+                continue;
+            }
+            struct dirent *e;
+            int shown = 0;
+            while ((e = readdir(d)) != NULL && shown++ < 40) {
+                ESP_LOGW(TAG, "  %s%s", e->d_name, e->d_type == DT_DIR ? "/" : "");
+            }
+            closedir(d);
+        }
+    }
 
-    for (int i = 0; i < NUM_POTS; i++) {
-        lv_obj_t *col = lv_obj_create(panel);
-        lv_obj_remove_style_all(col);
-        lv_obj_set_size(col, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-        lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_flex_align(col, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_row(col, 4, 0);
-        lv_obj_clear_flag(col, LV_OBJ_FLAG_SCROLLABLE);
+    for (size_t i = files.size(); i > 1; i--) {     // Fisher-Yates shuffle, hardware RNG
+        std::swap(files[i - 1], files[esp_random() % i]);
+    }
 
-        lv_obj_t *bar = lv_bar_create(col);         // taller than wide -> vertical
-        lv_obj_set_size(bar, 16, 56);
-        lv_bar_set_range(bar, 0, 1000);
-        lv_obj_set_style_bg_color(bar, LED_OFF_COLOR, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(bar, lv_palette_main(LV_PALETTE_ORANGE), LV_PART_INDICATOR);
+    int loaded = 0;
+    for (const std::string &path : files) {
+        if (loaded == NUM_PADS) {
+            break;
+        }
+        int slot = audio_load_wav(path.c_str());
+        if (slot < 0) {
+            continue;
+        }
+        std::string name = path.substr(path.find_last_of('/') + 1);
+        name = name.substr(0, name.size() - 4);     // drop ".wav"
+        s_pad_slot[loaded] = slot;
+        s_pad_name[loaded] = name;
+        ESP_LOGI(TAG, "Pad %d -> %s", loaded + 1, path.c_str() + strlen(SAMPLE_DIR) + 1);
+        loaded++;
+    }
 
-        lv_obj_t *val = lv_label_create(col);
-        lv_obj_set_style_text_font(val, &lv_font_montserrat_12, 0);
-        lv_label_set_text(val, "--");
+    for (int p = loaded; loaded > 0 && p < NUM_PADS; p++) {
+        s_pad_slot[p] = s_pad_slot[p % loaded];
+        s_pad_name[p] = s_pad_name[p % loaded];
+    }
+    for (int p = 0; p < NUM_PADS; p++) {
+        seq_set_slot(p, s_pad_slot[p]);             // sequencer track N plays pad N's sound
+    }
+    s_kit_loaded = loaded;
+    ESP_LOGI(TAG, "Kit: %d sample(s) loaded, %u KB PSRAM free", loaded,
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+}
 
-        s_pot_bar[i] = bar;
-        s_pot_value[i] = val;
+// What the 16 LEDs show in each mode.
+static uint16_t leds_for_mode(void)
+{
+    switch (s_mode) {
+    case MODE_SOUND_SELECT:
+        return (uint16_t)(1u << s_sound);           // the chosen sound's pad
+    case MODE_SEQUENCER:
+        return seq_track(s_sound);                  // steps that are on for the chosen sound
+    default:
+        return (uint16_t)(panel_held() & 0xFFFF);   // live: a pad lights while held
     }
 }
 
-// Full-screen input test (320x170):
-//   status line                                   (top, small)
-//   left: "Button N" / "Position N"   right: 4 pot bars
-//   8 LEDs 1-8 with hit counters                  (bottom)
-// Each board is reported independently, so one missing board doesn't
-// hide the others. Must be called with the LVGL lock held.
-static void input_test_screen_create(esp_err_t btn_result, esp_err_t sw_result, esp_err_t adc_result)
+// Panel task, every debounced press/release. Sound goes out first: that's the
+// latency that matters. Must not block (no LVGL, no logging).
+static void on_button(int b, bool pressed)
+{
+    if (pressed && b < NUM_PADS) {
+        switch (s_mode) {
+        case MODE_SOUND_SELECT:
+            audio_trigger(s_pad_slot[b], PAD_GAIN);
+            s_sound = b;
+            break;
+        case MODE_SEQUENCER:
+            seq_toggle(s_sound, b);
+            break;
+        case MODE_LIVE:
+            audio_trigger(s_pad_slot[b], PAD_GAIN);  // on top of the sequence, which keeps running
+            break;
+        }
+    } else if (pressed) {
+        switch (b - NUM_PADS) {
+        case 0: s_mode = MODE_SOUND_SELECT; break;
+        case 1: s_mode = MODE_SEQUENCER; break;
+        case 2: s_mode = MODE_LIVE; break;
+        case 3: seq_set_playing(!seq_is_playing()); break;
+        }
+    }
+    panel_set_leds(leds_for_mode());
+}
+
+// ---------------------------------------------------------------------------
+// Screen (320x170):
+//   [MODE]                                  > 120 BPM
+//   SOUND 5
+//   Sample name
+//   hint for this mode
+//   BAR 1         BAR 2         BAR 3         BAR 4
+//   [][][][]      [][][][]      [][][][]      [][][][]   <- chosen sound's steps, playhead outlined
+//   A1 Sound   A2 Sequencer   A3 Live   A4 Play/Stop
+// ---------------------------------------------------------------------------
+#define STEP_W          16
+#define STEP_H          26
+#define STEP_GAP        3
+#define BAR_GAP         10
+#define GRID_Y          112
+#define COL_STEP_OFF    lv_palette_darken(LV_PALETTE_GREY, 4)
+#define COL_DIM_TEXT    lv_palette_main(LV_PALETTE_GREY)
+
+static const struct {
+    const char *name;
+    const char *hint;
+    lv_palette_t color;
+} MODE_INFO[NUM_MODES] = {
+    { "SOUND SELECT", "Press a pad to choose and hear its sound", LV_PALETTE_ORANGE },
+    { "SEQUENCER",    "Pads turn this sound on/off per beat",     LV_PALETTE_CYAN },
+    { "LIVE",         "Play the pads over the running beat",      LV_PALETTE_PINK },
+};
+
+static lv_obj_t *s_mode_chip, *s_mode_label, *s_transport_label;
+static lv_obj_t *s_sound_num_label, *s_sound_name_label, *s_hint_label;
+static lv_obj_t *s_step_cell[SEQ_STEPS];
+
+static void drum_ui_timer_cb(lv_timer_t *timer);
+
+static int step_x(int step)
+{
+    int grid_w = SEQ_STEPS * STEP_W + (SEQ_STEPS - 4) * STEP_GAP + 3 * BAR_GAP;
+    int bar = step / 4;
+    return (LV_HOR_RES - grid_w) / 2 + step * STEP_W + (step - bar) * STEP_GAP + bar * BAR_GAP;
+}
+
+static lv_obj_t *small_label(lv_obj_t *parent, const char *text, lv_color_t color)
+{
+    lv_obj_t *l = lv_label_create(parent);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(l, color, 0);
+    lv_label_set_text(l, text);
+    return l;
+}
+
+// Must be called with the LVGL lock held.
+static void drum_screen_create(esp_err_t panel_result)
 {
     lv_obj_t *scr = lv_scr_act();
     lv_obj_clean(scr);
@@ -259,315 +351,116 @@ static void input_test_screen_create(esp_err_t btn_result, esp_err_t sw_result, 
     lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
     lv_obj_set_style_text_color(scr, lv_color_white(), 0);
 
-    lv_obj_t *status = lv_label_create(scr);
-    lv_obj_set_style_text_font(status, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(status, lv_palette_main(LV_PALETTE_GREY), 0);
-    lv_label_set_text_fmt(status, "Btn 0x%02X %s   Sw 0x%02X %s   ADC 0x%02X %s",
-                          BOARD_EXP_BUTTONS_ADDR, btn_result == ESP_OK ? "OK" : "--",
-                          BOARD_EXP_SWITCH_ADDR, sw_result == ESP_OK ? "OK" : "--",
-                          BOARD_EXP_ADC_ADDR, adc_result == ESP_OK ? "OK" : "--");
-    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 4);
+    s_mode_chip = lv_obj_create(scr);
+    lv_obj_remove_style_all(s_mode_chip);
+    lv_obj_set_size(s_mode_chip, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_hor(s_mode_chip, 8, 0);
+    lv_obj_set_style_pad_ver(s_mode_chip, 3, 0);
+    lv_obj_set_style_radius(s_mode_chip, 4, 0);
+    lv_obj_set_style_bg_opa(s_mode_chip, LV_OPA_COVER, 0);
+    lv_obj_set_pos(s_mode_chip, 8, 6);
+    s_mode_label = lv_label_create(s_mode_chip);
+    lv_obj_set_style_text_font(s_mode_label, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_mode_label, lv_color_black(), 0);
 
-    pot_panel_create(scr, adc_result);
+    s_transport_label = lv_label_create(scr);
+    lv_obj_set_style_text_font(s_transport_label, &lv_font_montserrat_16, 0);
+    lv_obj_align(s_transport_label, LV_ALIGN_TOP_RIGHT, -8, 9);
 
-    s_pos_label = lv_label_create(scr);
-    if (sw_result == ESP_OK) {
-        lv_obj_set_style_text_font(s_pos_label, &lv_font_montserrat_28, 0);
-        lv_label_set_text(s_pos_label, "Position -");
+    s_sound_num_label = small_label(scr, "", COL_DIM_TEXT);
+    lv_obj_set_pos(s_sound_num_label, 8, 38);
+
+    s_sound_name_label = lv_label_create(scr);
+    lv_obj_set_style_text_font(s_sound_name_label, &lv_font_montserrat_22, 0);
+    lv_obj_set_width(s_sound_name_label, LV_HOR_RES - 16);
+    lv_label_set_long_mode(s_sound_name_label, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(s_sound_name_label, 8, 52);
+
+    s_hint_label = small_label(scr, "", COL_DIM_TEXT);
+    lv_obj_set_pos(s_hint_label, 8, 80);
+
+    for (int bar = 0; bar < 4; bar++) {
+        lv_obj_t *l = small_label(scr, "", COL_DIM_TEXT);
+        lv_label_set_text_fmt(l, "BAR %d", bar + 1);
+        lv_obj_set_pos(l, step_x(bar * 4), GRID_Y - 16);
+    }
+    for (int i = 0; i < SEQ_STEPS; i++) {
+        lv_obj_t *cell = lv_obj_create(scr);
+        lv_obj_remove_style_all(cell);
+        lv_obj_set_size(cell, STEP_W, STEP_H);
+        lv_obj_set_pos(cell, step_x(i), GRID_Y);
+        lv_obj_set_style_radius(cell, 3, 0);
+        lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(cell, COL_STEP_OFF, 0);
+        lv_obj_set_style_border_color(cell, lv_color_white(), 0);
+        lv_obj_set_style_border_width(cell, 0, 0);
+        s_step_cell[i] = cell;
+    }
+
+    lv_obj_t *footer;
+    if (panel_result == ESP_OK) {
+        footer = small_label(scr, "A1 Sound    A2 Sequencer    A3 Live    A4 Play/Stop", COL_DIM_TEXT);
     } else {
-        label_set_error(s_pos_label, "Switch", sw_result);
+        footer = small_label(scr, "", lv_palette_main(LV_PALETTE_RED));
+        lv_label_set_text_fmt(footer, "Front panel not found (%s)", esp_err_to_name(panel_result));
     }
-    lv_obj_align(s_pos_label, LV_ALIGN_TOP_MID, LEFT_X, POS_LABEL_Y);
+    lv_obj_align(footer, LV_ALIGN_BOTTOM_MID, 0, -6);
 
-    s_btn_label = lv_label_create(scr);
-    if (btn_result != ESP_OK) {
-        label_set_error(s_btn_label, "Buttons", btn_result);
-        lv_obj_align(s_btn_label, LV_ALIGN_TOP_MID, LEFT_X, BTN_LABEL_Y);
-        s_btn_label = NULL;
-        lv_timer_create(button_ui_timer_cb, BUTTON_UI_MS, NULL);   // still drives switch + pots
-        return;
-    }
-    lv_obj_set_style_text_font(s_btn_label, &lv_font_montserrat_20, 0);
-    lv_label_set_text(s_btn_label, "Press a button");
-    lv_obj_align(s_btn_label, LV_ALIGN_TOP_MID, LEFT_X, BTN_LABEL_Y);
-
-    // Row of 8 columns (LED + hit counter). Plain flex containers with all
-    // theme styling removed, so default padding/borders don't push things around.
-    lv_obj_t *row = lv_obj_create(scr);
-    lv_obj_remove_style_all(row);
-    lv_obj_set_size(row, LV_HOR_RES, LV_SIZE_CONTENT);
-    lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -6);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-
-    for (int i = 0; i < NUM_BUTTONS; i++) {
-        lv_obj_t *col = lv_obj_create(row);
-        lv_obj_remove_style_all(col);
-        lv_obj_set_size(col, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-        lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_flex_align(col, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_row(col, 4, 0);
-        lv_obj_clear_flag(col, LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t *led = lv_obj_create(col);
-        lv_obj_remove_style_all(led);
-        lv_obj_set_size(led, 30, 30);
-        lv_obj_set_style_radius(led, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_opa(led, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(led, LED_OFF_COLOR, 0);
-        lv_obj_clear_flag(led, LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t *num = lv_label_create(led);
-        lv_label_set_text_fmt(num, "%d", i + 1);
-        lv_obj_center(num);
-
-        lv_obj_t *count = lv_label_create(col);
-        lv_obj_set_style_text_font(count, &lv_font_montserrat_12, 0);
-        lv_obj_set_style_text_color(count, lv_palette_main(LV_PALETTE_GREY), 0);
-        lv_label_set_text(count, "0");
-
-        s_btn_led[i] = led;
-        s_btn_count[i] = count;
-    }
-
-    s_btn_events = xQueueCreate(32, sizeof(uint8_t));
-    assert(s_btn_events);
-    lv_timer_create(button_ui_timer_cb, BUTTON_UI_MS, NULL);
+    lv_timer_create(drum_ui_timer_cb, UI_PERIOD_MS, NULL);
 }
 
 // Runs inside lv_timer_handler(), so the LVGL lock is already held.
-static void button_ui_timer_cb(lv_timer_t *timer)
+// Redraws only what changed.
+static void drum_ui_timer_cb(lv_timer_t *timer)
 {
-    static uint32_t flash_until[NUM_BUTTONS];
-    static uint32_t shown_hits[NUM_BUTTONS];
-    static bool shown_on[NUM_BUTTONS];
-    static int8_t shown_pos = -1;
-    static int shown_pot[NUM_POTS] = {-100, -100, -100, -100};
-    uint32_t now = lv_tick_get();
+    static int shown_mode = -1, shown_sound = -1, shown_step = -2, shown_bpm = -1, shown_playing = -1;
+    static int shown_pattern = -1;
 
-    int8_t pos = s_switch_pos;
-    if (s_exp_switch && pos != shown_pos) {
-        lv_label_set_text_fmt(s_pos_label, "Position %d", pos + 1);
-        lv_obj_align(s_pos_label, LV_ALIGN_TOP_MID, LEFT_X, POS_LABEL_Y);   // re-center for new width
-        shown_pos = pos;
+    int mode = s_mode;
+    int sound = s_sound;
+    int step = seq_current_step();
+    int bpm = seq_bpm();
+    int playing = seq_is_playing();
+    int pattern = seq_track(sound);
+    lv_color_t accent = lv_palette_main(MODE_INFO[mode].color);
+
+    bool mode_changed = mode != shown_mode;
+    if (mode_changed) {
+        lv_obj_set_style_bg_color(s_mode_chip, accent, 0);
+        lv_label_set_text(s_mode_label, MODE_INFO[mode].name);
+        lv_label_set_text(s_hint_label, MODE_INFO[mode].hint);
+        shown_mode = mode;
     }
 
-    if (s_adc) {
-        for (int i = 0; i < NUM_POTS; i++) {
-            int p = pot_permille(s_pot_mv[i]);
-            if (abs(p - shown_pot[i]) >= 5) {       // 0.5% deadband: no redraws on ADC noise
-                lv_bar_set_value(s_pot_bar[i], p, LV_ANIM_OFF);
-                lv_label_set_text_fmt(s_pot_value[i], "%d%%", (p + 5) / 10);
-                shown_pot[i] = p;
-            }
-        }
-    }
-
-    if (!s_btn_label) {
-        return;     // buttons board missing
-    }
-
-    uint8_t idx;
-    while (xQueueReceive(s_btn_events, &idx, 0) == pdTRUE) {   // last hit wins the label
-        flash_until[idx] = now + BUTTON_FLASH_MS;
-        lv_label_set_text_fmt(s_btn_label, "Button %d", idx + 1);
-        lv_obj_align(s_btn_label, LV_ALIGN_TOP_MID, LEFT_X, BTN_LABEL_Y);  // re-center for new width
-    }
-
-    uint8_t held = s_btn_held;
-    for (int i = 0; i < NUM_BUTTONS; i++) {
-        bool on = (held & (1 << i)) || (int32_t)(flash_until[i] - now) > 0;
-        if (on != shown_on[i]) {
-            lv_obj_set_style_bg_color(s_btn_led[i], on ? LED_ON_COLOR : LED_OFF_COLOR, 0);
-            shown_on[i] = on;
-        }
-        uint32_t hits = s_stats.hits[i];
-        if (hits != shown_hits[i]) {
-            lv_label_set_text_fmt(s_btn_count[i], "%lu", (unsigned long)hits);
-            shown_hits[i] = hits;
-        }
-    }
-}
-
-// Debounce tuned for drum triggers (arcade microswitches):
-//  - A hit fires on the FIRST read that sees the button down -> latency is
-//    at most one poll interval, and short taps can't be missed.
-//  - After that the button is "held" and ignores all bounce until it has read
-//    released continuously for BUTTON_RELEASE_MS. Only then can it fire again.
-// No logging in here: a console write can block for tens of ms when no
-// serial monitor is attached, which would stall polling.
-static void button_poll_task(void *arg)
-{
-    uint8_t held = 0;                       // bit i set = button i held
-    uint8_t prev_down = 0;                  // last raw reading, for raw edge stats
-    int64_t up_since[NUM_BUTTONS] = {0};    // held buttons: when they started reading released (0 = reading down)
-    int64_t hit_at[NUM_BUTTONS] = {0};
-    int64_t last_poll = 0;
-    TickType_t last_wake = xTaskGetTickCount();
-    int switch_div = 0;
-    int8_t sw_candidate = -1;
-    int sw_count = 0;
-
-    for (int i = 0; i < NUM_BUTTONS; i++) {
-        s_stats.min_press_us[i] = UINT32_MAX;
-    }
-
-    while (1) {
-        int64_t now = esp_timer_get_time();
-        if (last_poll && (uint32_t)(now - last_poll) > s_stats.max_gap_us) {
-            s_stats.max_gap_us = now - last_poll;
-        }
-        last_poll = now;
-
-        uint16_t port;
-
-        // Switch: slow, not timing critical. Only accept a reading with exactly
-        // one position closed; between detents a rotary switch may show none
-        // (or two, if make-before-break), so keep the last good position.
-        if (s_exp_switch && ++switch_div >= SWITCH_POLL_DIV) {
-            switch_div = 0;
-            if (pcf8575_read(s_exp_switch, &port) == ESP_OK) {
-                uint8_t closed = ~(port >> 8) & 0xFF;     // P10-P17, active low
-                if (closed && !(closed & (closed - 1))) { // exactly one bit set
-                    int8_t pos = __builtin_ctz(closed);
-                    if (pos == sw_candidate) {
-                        if (++sw_count >= SWITCH_STABLE_READS) {
-                            s_switch_pos = pos;
-                        }
-                    } else {
-                        sw_candidate = pos;
-                        sw_count = 1;
-                    }
-                }
-            }
-        }
-
-        if (!s_exp_buttons) {
-            vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(BUTTON_POLL_MS));
-            continue;
-        }
-
-        if (pcf8575_read(s_exp_buttons, &port) == ESP_OK) {
-            uint8_t down = ~port & 0xFF;    // active low: 0 on the pin = pressed
-            uint8_t new_lows = down & ~prev_down;
-            prev_down = down;
-
-            for (int i = 0; i < NUM_BUTTONS; i++) {
-                uint8_t bit = 1 << i;
-                if (new_lows & bit) {
-                    s_stats.raw_lows[i] = s_stats.raw_lows[i] + 1;
-                }
-                if (!(held & bit)) {
-                    if (down & bit) {                       // new hit
-                        held |= bit;
-                        up_since[i] = 0;
-                        hit_at[i] = now;
-                        s_stats.hits[i] = s_stats.hits[i] + 1;
-                        uint8_t idx = i;
-                        if (s_btn_events) {
-                            xQueueSend(s_btn_events, &idx, 0);  // drop if UI is behind
-                        }
-                    }
-                } else if (down & bit) {
-                    up_since[i] = 0;                        // still down, or bouncing
-                } else if (up_since[i] == 0) {
-                    up_since[i] = now;                      // first released read
-                } else if (now - up_since[i] >= BUTTON_RELEASE_MS * 1000) {
-                    held &= ~bit;                           // released for good: re-arm
-                    uint32_t press = up_since[i] - hit_at[i];
-                    if (press < s_stats.min_press_us[i]) {
-                        s_stats.min_press_us[i] = press;
-                    }
-                }
-            }
-            s_btn_held = held;
+    if (sound != shown_sound) {
+        lv_label_set_text_fmt(s_sound_num_label, "SOUND %d", sound + 1);
+        if (s_kit_loaded) {
+            lv_obj_set_style_text_color(s_sound_name_label, lv_color_white(), 0);
+            lv_label_set_text(s_sound_name_label, s_pad_name[sound].c_str());
         } else {
-            s_stats.read_errors = s_stats.read_errors + 1;
+            lv_obj_set_style_text_color(s_sound_name_label, lv_palette_main(LV_PALETTE_RED), 0);
+            lv_label_set_text(s_sound_name_label, "No samples loaded");
         }
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(BUTTON_POLL_MS));
+        shown_sound = sound;
     }
-}
 
-// Reads all pots in a loop. Each conversion sleeps ~2 ms, during which the
-// bus is free for the button poller, so this never delays a hit.
-static void pot_task(void *arg)
-{
-    while (1) {
-        for (int i = 0; i < NUM_POTS; i++) {
-            int mv;
-            if (ads1115_read_mv(s_adc, i, &mv) == ESP_OK) {
-                s_pot_mv[i] = mv;
-            } else {
-                s_pot_errors = s_pot_errors + 1;
-            }
-        }
-        vTaskDelay(pdMS_TO_TICKS(POT_PERIOD_MS));
+    if (playing != shown_playing || bpm != shown_bpm) {
+        lv_obj_set_style_text_color(s_transport_label,
+                                    playing ? lv_palette_main(LV_PALETTE_GREEN) : COL_DIM_TEXT, 0);
+        lv_label_set_text_fmt(s_transport_label, "%s  %d BPM", playing ? LV_SYMBOL_PLAY : LV_SYMBOL_STOP, bpm);
+        lv_obj_align(s_transport_label, LV_ALIGN_TOP_RIGHT, -8, 9);   // re-anchor for new width
+        shown_playing = playing;
+        shown_bpm = bpm;
     }
-}
 
-// Low-priority logger: once there's been any activity, prints the cumulative
-// stats every 2 s (repeating, so a monitor attached later still sees them).
-// raw > hits is normal (bounce); hits < actual presses means a miss.
-// Also logs switch position and pot changes as they happen.
-static void button_stats_task(void *arg)
-{
-    int8_t logged_pos = -1;
-    int logged_pot[NUM_POTS] = {-100, -100, -100, -100};
-    int tick = 0;
-    while (1) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-
-        int8_t pos = s_switch_pos;
-        if (pos != logged_pos) {
-            ESP_LOGI(TAG, "Switch position %d (P1%d)", pos + 1, pos);
-            logged_pos = pos;
+    if (mode_changed || pattern != shown_pattern || step != shown_step) {
+        for (int i = 0; i < SEQ_STEPS; i++) {
+            bool on = pattern & (1 << i);
+            lv_obj_set_style_bg_color(s_step_cell[i], on ? accent : COL_STEP_OFF, 0);
+            lv_obj_set_style_border_width(s_step_cell[i], i == step ? 2 : 0, 0);
         }
-
-        if (s_adc) {
-            int mv[NUM_POTS];
-            bool changed = false;
-            for (int i = 0; i < NUM_POTS; i++) {
-                mv[i] = s_pot_mv[i];
-                if (abs(mv[i] - logged_pot[i]) >= 50) {   // log moves of >= 50 mV (~1.5%)
-                    changed = true;
-                }
-            }
-            if (changed) {
-                ESP_LOGI(TAG, "Pots (mV): %4d %4d %4d %4d   err=%lu",
-                         mv[0], mv[1], mv[2], mv[3], (unsigned long)s_pot_errors);
-                for (int i = 0; i < NUM_POTS; i++) {
-                    logged_pot[i] = mv[i];
-                }
-            }
-        }
-        if (++tick < 20) {          // button stats every 2 s
-            continue;
-        }
-        tick = 0;
-
-        uint32_t total = 0;
-        for (int i = 0; i < NUM_BUTTONS; i++) {
-            total += s_stats.raw_lows[i];
-        }
-        if (total == 0 && s_stats.read_errors == 0) {
-            continue;
-        }
-
-        char line[256] = "";
-        int n = 0;
-        for (int i = 0; i < NUM_BUTTONS && n < (int)sizeof(line); i++) {
-            if (!s_stats.raw_lows[i]) {
-                continue;
-            }
-            uint32_t mp = s_stats.min_press_us[i];
-            n += snprintf(line + n, sizeof(line) - n, "B%d hits=%lu raw=%lu min=%s%lums  ",
-                          i + 1, (unsigned long)s_stats.hits[i], (unsigned long)s_stats.raw_lows[i],
-                          mp == UINT32_MAX ? "-" : "", mp == UINT32_MAX ? 0UL : (unsigned long)(mp / 1000));
-        }
-        ESP_LOGI(TAG, "%s| max_gap=%lu.%lums read_err=%lu", line,
-                 (unsigned long)(s_stats.max_gap_us / 1000), (unsigned long)(s_stats.max_gap_us % 1000 / 100),
-                 (unsigned long)s_stats.read_errors);
+        shown_pattern = pattern;
+        shown_step = step;
     }
 }
 
@@ -592,18 +485,22 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "------ Initialize SD CARD.");
     sd_card_init();     // mounted at /sdcard; result is logged by the driver
 
-    ESP_LOGI(TAG, "------ Initialize EXTERNAL I2C (expanders, ADC).");
-    esp_err_t exp_result = ext_i2c_init();
-    esp_err_t btn_result = exp_result;
-    esp_err_t sw_result = exp_result;
-    esp_err_t adc_result = exp_result;
-#ifdef BOARD_EXP_BUTTONS_ADDR
-    if (exp_result == ESP_OK) {
-        btn_result = pcf8575_open(BOARD_EXP_BUTTONS_ADDR, &s_exp_buttons);
-        sw_result = pcf8575_open(BOARD_EXP_SWITCH_ADDR, &s_exp_switch);
-        adc_result = ads1115_open(BOARD_EXP_ADC_ADDR, &s_adc);
-    }
+#if CONFIG_DRUM_IO_CALIBRATION
+    io_calibrate_run();     // interactive over idf.py monitor; replaces the normal app
+    return;
 #endif
+
+    ESP_LOGI(TAG, "------ Initialize SEQUENCER + AUDIO.");
+    seq_init();                 // before the kit: loading it assigns each track its sound
+    for (int p = 0; p < NUM_PADS; p++) {
+        s_pad_slot[p] = -1;
+    }
+    if (audio_init() == ESP_OK && sd_card_is_mounted()) {
+        load_random_kit();
+    }
+
+    ESP_LOGI(TAG, "------ Initialize FRONT PANEL (expanders, ADCs).");
+    esp_err_t panel_result = panel_init();
 
 
     ESP_LOGI(TAG, "Initialize LVGL library");
@@ -622,11 +519,27 @@ extern "C" void app_main(void)
 
 //     lv_disp_draw_buf_init(&disp_buf, buf1, buf2, DISPLAY_BUFFER_SIZE);
 // #else
-    lv_color_t *buf1 = (lv_color_t *)heap_caps_malloc(DISPLAY_BUFFER_SIZE * sizeof(lv_color_t), MALLOC_CAP_SPIRAM);
+    // Draw buffers in internal DMA RAM, not PSRAM. IDF 5.5.0's i80 driver starts
+    // the LCD 1 us after the DMA; with the audio mixer keeping PSRAM busy that's
+    // not enough for the DMA to fetch from PSRAM, the transfer stalls and the
+    // screen freezes (logged as "gdma_link_mount_buffers: no more space for
+    // buffer mounting"). Upstream fix: IDF commit d3bdd18 (5.5.x). Fall back to
+    // PSRAM only if internal RAM is short.
+    const uint32_t draw_caps = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
+    lv_color_t *buf1 = (lv_color_t *)heap_caps_malloc(DISPLAY_BUFFER_SIZE * sizeof(lv_color_t), draw_caps);
+    lv_color_t *buf2 = (lv_color_t *)heap_caps_malloc(DISPLAY_BUFFER_SIZE * sizeof(lv_color_t), draw_caps);
+    if (!buf1 || !buf2) {
+        ESP_LOGW(TAG, "No internal RAM for LVGL draw buffers, using PSRAM (screen may stall under audio load)");
+        heap_caps_free(buf1);
+        heap_caps_free(buf2);
+        buf1 = (lv_color_t *)heap_caps_malloc(DISPLAY_BUFFER_SIZE * sizeof(lv_color_t), MALLOC_CAP_SPIRAM);
+        buf2 = (lv_color_t *)heap_caps_malloc(DISPLAY_BUFFER_SIZE * sizeof(lv_color_t), MALLOC_CAP_SPIRAM);
+    }
     assert(buf1);
-
-    lv_color_t *buf2 = (lv_color_t *)heap_caps_malloc(DISPLAY_BUFFER_SIZE * sizeof(lv_color_t), MALLOC_CAP_SPIRAM);
     assert(buf2);
+    ESP_LOGI(TAG, "LVGL draw buffers: 2 x %u bytes, %u KB internal RAM left",
+             (unsigned)(DISPLAY_BUFFER_SIZE * sizeof(lv_color_t)),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
 
     // initialize LVGL draw buffers
     lv_disp_draw_buf_init(&disp_buf, buf1, buf2, DISPLAY_BUFFER_SIZE);
@@ -685,11 +598,7 @@ extern "C" void app_main(void)
 // #elif CONFIG_USE_DEMO_STRESS
 //         lv_demo_stress();
 // #elif CONFIG_USE_DEMO_MUSIC
-        if (exp_result == ESP_ERR_NOT_SUPPORTED) {
-            lv_demo_music();    // boards without the expander
-        } else {
-            input_test_screen_create(btn_result, sw_result, adc_result);
-        }
+        drum_screen_create(panel_result);
 // #endif
         // Release the mutex
         example_lvgl_unlock();
@@ -699,14 +608,10 @@ extern "C" void app_main(void)
     // xTaskCreate(example_lvgl_port_task, "LVGL", EXAMPLE_LVGL_TASK_STACK_SIZE, NULL, EXAMPLE_LVGL_TASK_PRIORITY, NULL);
     xTaskCreate(example_lvgl_port_task, "LVGL", EXAMPLE_LVGL_TASK_STACK_SIZE, NULL, tskIDLE_PRIORITY, NULL);
 
-    if (s_exp_buttons || s_exp_switch) {
-        xTaskCreate(button_poll_task, "buttons", 4096, NULL, BUTTON_TASK_PRIO, NULL);
+    panel_set_leds(leds_for_mode());
+    if (panel_result == ESP_OK) {
+        panel_start(on_button);
     }
-    if (s_adc) {
-        xTaskCreate(pot_task, "pots", 3072, NULL, POT_TASK_PRIO, NULL);
-    }
-    if (s_exp_buttons || s_exp_switch || s_adc) {
-        xTaskCreate(button_stats_task, "btn_stats", 4096, NULL, 1, NULL);
-    }
+    seq_set_playing(true);      // the beat runs from boot; Accessory 4 stops/starts it
 
 }

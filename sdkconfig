@@ -615,6 +615,7 @@ CONFIG_USE_DEMO_WIDGETS=y
 # CONFIG_USE_DEMO_BENCHMARK is not set
 # CONFIG_USE_DEMO_STRESS is not set
 # CONFIG_USE_DEMO_MUSIC is not set
+# CONFIG_DRUM_IO_CALIBRATION is not set
 # end of LilyGo Display Product Configuration
 
 #

@@ -17,4 +17,8 @@ idf_component_register(SRCS
     "pcf8575.c"
     "ext_i2c.c"
     "ads1115.c"
+    "audio.c"
+    "io_calibrate.c"
+    "panel.c"
+    "sequencer.c"
     INCLUDE_DIRS ".")

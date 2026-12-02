@@ -134,6 +134,11 @@ esp_err_t ext_i2c_init(void)
     return ESP_OK;
 }
 
+bool ext_i2c_probe(uint8_t addr)
+{
+    return s_bus && i2c_master_probe(s_bus, addr, EXT_I2C_TIMEOUT_MS) == ESP_OK;
+}
+
 esp_err_t ext_i2c_add_device(uint8_t addr, uint32_t scl_hz, i2c_master_dev_handle_t *out)
 {
     *out = NULL;
@@ -158,6 +163,12 @@ esp_err_t ext_i2c_init(void)
 {
     ESP_LOGW(TAG, "No external I2C pins defined for this board");
     return ESP_ERR_NOT_SUPPORTED;
+}
+
+bool ext_i2c_probe(uint8_t addr)
+{
+    (void)addr;
+    return false;
 }
 
 esp_err_t ext_i2c_add_device(uint8_t addr, uint32_t scl_hz, i2c_master_dev_handle_t *out)

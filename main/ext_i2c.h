@@ -10,6 +10,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "esp_err.h"
 #include "driver/i2c_master.h"
 
@@ -24,6 +25,9 @@ extern "C" {
  * ESP_ERR_NOT_FOUND if no device answers.
  */
 esp_err_t ext_i2c_init(void);
+
+/** True if a device ACKs at `addr` (no log noise when it doesn't). */
+bool ext_i2c_probe(uint8_t addr);
 
 /** Probe `addr` and attach it at `scl_hz`. ESP_ERR_NOT_FOUND if it doesn't answer. */
 esp_err_t ext_i2c_add_device(uint8_t addr, uint32_t scl_hz, i2c_master_dev_handle_t *out);

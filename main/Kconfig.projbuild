@@ -76,4 +76,13 @@ menu "LilyGo Display Product Configuration"
             bool "lvgl Music player demo"
     endchoice
 
+    config DRUM_IO_CALIBRATION
+        bool "Boot into I/O wiring calibration (serial console)"
+        default n
+        help
+            Instead of the normal app, run an interactive calibration over
+            `idf.py monitor` that maps each button, switch, slider, pot and LED
+            to its expander pin / ADC channel and prints (and saves to
+            /sdcard/io_map.h) the resulting io_map.h.
+
 endmenu

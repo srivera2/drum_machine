@@ -219,8 +219,8 @@
 #define BOARD_TFT_RD         (9)
 #define BOARD_I2C_SCL        (17)
 #define BOARD_I2C_SDA        (18)
-#define BOARD_TOUCH_IRQ      (16)
-#define BOARD_TOUCH_RST      (21)
+// This build is the non-touch T-Display-S3 (no touch controller answers on
+// I2C), so the touch pins GPIO16/21 are reused for I2S below.
 
 // External SD card reader (SPI mode, on SPI2 - the LCD uses the i80 bus, so SPI2 is free)
 #define BOARD_SD_CS          (10)
@@ -228,18 +228,21 @@
 #define BOARD_SD_SCLK        (12)
 #define BOARD_SD_MISO        (13)
 
-// PCF8575 16-bit I/O expanders on their own I2C bus (port 1).
+// PCF8575 I/O expanders + ADS1115 ADCs on their own I2C bus (port 1).
 // GPIO43/44 are the UART0 pins - free because the console runs over USB-Serial-JTAG.
 #define BOARD_EXP_SDA        (43)
 #define BOARD_EXP_SCL        (44)
-#define BOARD_EXP_BUTTONS_ADDR  (0x23)   // 8 drum buttons on P00-P07
-#define BOARD_EXP_SWITCH_ADDR   (0x21)   // 8-position switch on P10-P17
-#define BOARD_EXP_ADC_ADDR      (0x48)   // ADS1115, 4 pots on AIN0-AIN3
+// Device addresses and pin assignments come from main/io_map.h (io_calibrate).
+
+// I2S audio out (e.g. MAX98357A: BCLK, LRC, DIN)
+#define BOARD_I2S_BCLK       (16)
+#define BOARD_I2S_WS         (21)
+#define BOARD_I2S_DOUT       (1)
 
 #define AMOLED_WIDTH         (170)
 #define AMOLED_HEIGHT        (320)
 
-#define BOARD_HAS_TOUCH      1
+#define BOARD_HAS_TOUCH      0
 
 #define DISPLAY_BUFFER_SIZE  (AMOLED_WIDTH * 100)
 

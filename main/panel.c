@@ -26,6 +26,10 @@ static const char *TAG = "panel";
 #define ANALOG_PERIOD_MS    10
 #define ANALOG_TASK_PRIO    2
 
+// LED wiring. 0 = LED lights when its pin is HIGH (this build's wiring);
+// 1 = LED lights when the pin is pulled LOW (3.3V -> resistor -> LED -> pin).
+#define LED_ACTIVE_LOW      0
+
 #define MAX_EXP             8
 #define MAX_ADC             4
 
@@ -59,6 +63,7 @@ static bit_t s_sw[PANEL_NUM_SWITCHES][IO_NUM_SWITCH];
 static ana_t s_ana[PANEL_NUM_ANALOG];
 
 static panel_button_cb_t s_cb;
+static panel_switch_cb_t s_sw_cb;
 static volatile uint16_t s_led_mask;
 static volatile uint32_t s_held;
 static volatile int8_t s_sw_pos[PANEL_NUM_SWITCHES] = { -1, -1 };
@@ -175,10 +180,14 @@ static void apply_leds(uint16_t mask, bool force)
     static uint16_t written[MAX_EXP];
     uint16_t latch[MAX_EXP];
     for (int e = 0; e < s_nexp; e++) {
-        latch[e] = 0xFFFF;              // 1 = released: inputs stay readable, LEDs off
+        latch[e] = 0xFFFF;              // 1 = released: button/switch inputs stay readable
     }
     for (int i = 0; i < PANEL_NUM_LEDS; i++) {
-        if ((mask & (1u << i)) && s_led[i].exp >= 0) {
+        if (s_led[i].exp < 0) {
+            continue;
+        }
+        bool on = mask & (1u << i);
+        if (on == (bool)LED_ACTIVE_LOW) {           // drive low = on (active low) or off (active high)
             latch[s_led[i].exp] &= (uint16_t)~s_led[i].mask;
         }
     }
@@ -255,8 +264,11 @@ static void poll_task(void *arg)
                     closed++;
                 }
             }
-            if (closed == 1) {
+            if (closed == 1 && pos != s_sw_pos[s]) {
                 s_sw_pos[s] = (int8_t)pos;
+                if (s_sw_cb) {
+                    s_sw_cb(s, pos);
+                }
             }
         }
 
@@ -282,9 +294,10 @@ static void analog_task(void *arg)
     }
 }
 
-esp_err_t panel_start(panel_button_cb_t cb)
+esp_err_t panel_start(panel_button_cb_t button_cb, panel_switch_cb_t switch_cb)
 {
-    s_cb = cb;
+    s_cb = button_cb;
+    s_sw_cb = switch_cb;
     if (s_nexp_ok && xTaskCreate(poll_task, "panel", 4096, NULL, POLL_TASK_PRIO, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }

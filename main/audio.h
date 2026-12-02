@@ -23,6 +23,8 @@ extern "C" {
 #define AUDIO_MAX_SAMPLES   32      // sample slots
 #define AUDIO_NUM_VOICES    16      // sounds that can play at once (a full sequencer step + live pads)
 #define AUDIO_MAX_SECONDS   10      // longest sample accepted
+#define AUDIO_NUM_BUSES     16      // FX buses (one per pad sound): EQ + saturation each
+#define AUDIO_EQ_MAX_DB     12.0f   // EQ band gain range is +/- this
 
 /**
  * Set up I2S on BOARD_I2S_* pins and start the mixer task.
@@ -39,11 +41,37 @@ esp_err_t audio_init(void);
 int audio_load_wav(const char *path);
 
 /**
- * Start playing a slot. gain 0-255 (255 = full level).
+ * Start playing a slot through FX bus `bus` (0..AUDIO_NUM_BUSES-1), or dry
+ * (bus -1). gain 0-255 (255 = full level).
  * Non-blocking and safe from any task (not from an ISR); if the trigger
  * queue is full the hit is dropped rather than stalling the caller.
  */
+void audio_play(int slot, uint8_t gain, int bus);
+
+/** Same as audio_play(slot, gain, -1): no FX. */
 void audio_trigger(int slot, uint8_t gain);
+
+/**
+ * Set one bus's FX: 3-band EQ (low shelf 120 Hz, mid peak 1 kHz, high shelf
+ * 6 kHz) in dB, clamped to +/-AUDIO_EQ_MAX_DB, and saturation drive 0-1
+ * (0 = clean). All zero = bypass. Coefficients are computed here, in the
+ * caller's task; the mixer picks them up at its next block. Safe from any task.
+ */
+void audio_set_bus_fx(int bus, float low_db, float mid_db, float high_db, float drive);
+
+/**
+ * Master volume 0-255 (255 = full, the default). Applied to the final mix and
+ * ramped over one audio block, so moving it doesn't click. Safe from any task.
+ */
+void audio_set_volume(uint8_t volume);
+
+/**
+ * Whole-mix FX, each 0-1 (0 = off): `crush` lowers bit depth (16 -> 4 bits)
+ * and sample rate (down to ~1/24) together; `reverb` sets how wet and how long
+ * the hall reverb is. Chain: sounds -> reverb -> bitcrush -> volume.
+ * Safe from any task.
+ */
+void audio_set_master_fx(float crush, float reverb);
 
 /** Times the I2S output ran dry (should stay 0; non-zero = mixer starved). */
 uint32_t audio_underruns(void);

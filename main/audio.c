@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <math.h>
 #include "audio.h"
 #include "product_pins.h"
 #include "esp_log.h"
@@ -239,13 +240,15 @@ typedef struct {
     const int16_t *data;
     uint32_t len;
     uint32_t pos;
-    int32_t gain;       // 1..256 (Q8)
+    float gain;         // 0..1
+    int8_t bus;         // FX bus, -1 = dry
     bool active;
 } voice_t;
 
 typedef struct {
     uint8_t slot;
     uint8_t gain;
+    int8_t bus;
 } trigger_t;
 
 static i2s_chan_handle_t s_tx = NULL;
@@ -253,11 +256,205 @@ static QueueHandle_t s_triggers = NULL;
 static voice_t s_voices[AUDIO_NUM_VOICES];     // touched only by the mixer task
 static volatile uint32_t s_underruns = 0;
 static volatile uint32_t s_dropped = 0;
+static volatile int32_t s_master = 256;         // Q8 master gain target, 0..256
 
 static bool IRAM_ATTR on_send_q_ovf(i2s_chan_handle_t handle, i2s_event_data_t *event, void *ctx)
 {
     s_underruns = s_underruns + 1;      // DMA had nothing new to send -> output silence
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// Per-bus FX: 3 biquads (RBJ cookbook) in series, then a soft-clip saturator.
+// Runs in float on the mixer's core. A bus is only processed while it has
+// voices, plus a short tail so the filters ring out instead of cutting off.
+// ---------------------------------------------------------------------------
+#define EQ_LOW_HZ           120.0f
+#define EQ_MID_HZ           1000.0f
+#define EQ_MID_Q            0.8f
+#define EQ_HIGH_HZ          6000.0f
+#define SAT_MAX_DRIVE       16.0f   // drive 1.0 -> x16 into the clipper
+#define BUS_TAIL_BLOCKS     16      // ~35 ms of ring-out after the last voice ends
+#define PCM_FULL_SCALE      32768.0f
+
+typedef struct { float b0, b1, b2, a1, a2; } biquad_t;
+typedef struct { float z1, z2; } biquad_state_t;
+
+typedef struct {
+    biquad_t eq[3];
+    float drive;        // input gain into the clipper, 1 = off
+    float sat_norm;     // 1 / clip(drive): keeps full-scale peaks at full scale
+    bool bypass;
+} fx_params_t;
+
+typedef struct {
+    fx_params_t p;
+    biquad_state_t st[3];
+    int tail;           // blocks left to process after the last voice
+} bus_t;
+
+static bus_t s_bus[AUDIO_NUM_BUSES];                // mixer task only
+static fx_params_t s_fx_pending[AUDIO_NUM_BUSES];   // written by audio_set_bus_fx
+static volatile uint32_t s_fx_dirty;                // bit per bus with new params
+static portMUX_TYPE s_fx_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static biquad_t biquad_identity(void)
+{
+    return (biquad_t){ 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+}
+
+// type: 0 = low shelf, 1 = peaking, 2 = high shelf (shelf slope S = 1).
+static biquad_t biquad_design(int type, float hz, float q, float db)
+{
+    if (fabsf(db) < 0.05f) {
+        return biquad_identity();
+    }
+    float A = powf(10.0f, db / 40.0f);
+    float w0 = 2.0f * (float)M_PI * hz / AUDIO_SAMPLE_RATE;
+    float cw = cosf(w0), sw = sinf(w0);
+    float b0, b1, b2, a0, a1, a2;
+    if (type == 1) {
+        float alpha = sw / (2.0f * q);
+        b0 = 1.0f + alpha * A;
+        b1 = -2.0f * cw;
+        b2 = 1.0f - alpha * A;
+        a0 = 1.0f + alpha / A;
+        a1 = -2.0f * cw;
+        a2 = 1.0f - alpha / A;
+    } else {
+        float k = 2.0f * sqrtf(A) * (sw / 2.0f * sqrtf(2.0f));     // 2*sqrt(A)*alpha
+        float sign = type == 0 ? 1.0f : -1.0f;                     // low vs high shelf
+        b0 = A * ((A + 1) - sign * (A - 1) * cw + k);
+        b1 = sign * 2 * A * ((A - 1) - sign * (A + 1) * cw);
+        b2 = A * ((A + 1) - sign * (A - 1) * cw - k);
+        a0 = (A + 1) + sign * (A - 1) * cw + k;
+        a1 = -sign * 2 * ((A - 1) + sign * (A + 1) * cw);
+        a2 = (A + 1) + sign * (A - 1) * cw - k;
+    }
+    return (biquad_t){ b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0 };
+}
+
+// Fast tanh approximation (Pade), exact enough for a saturator, flat at +/-1 past |x| = 3.
+static inline float soft_clip(float x)
+{
+    if (x > 3.0f) return 1.0f;
+    if (x < -3.0f) return -1.0f;
+    float x2 = x * x;
+    return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+}
+
+static inline float biquad_run(const biquad_t *c, biquad_state_t *s, float x)
+{
+    float y = c->b0 * x + s->z1;          // transposed direct form II
+    s->z1 = c->b1 * x - c->a1 * y + s->z2;
+    s->z2 = c->b2 * x - c->a2 * y;
+    return y;
+}
+
+static void bus_process(bus_t *b, const float *in, float *mix)
+{
+    const fx_params_t *p = &b->p;
+    for (int k = 0; k < DMA_FRAME_NUM; k++) {
+        float y = in[k];
+        for (int f = 0; f < 3; f++) {
+            y = biquad_run(&p->eq[f], &b->st[f], y);
+        }
+        if (p->drive > 1.0f) {
+            y = soft_clip(y * (p->drive / PCM_FULL_SCALE)) * p->sat_norm * PCM_FULL_SCALE;
+        }
+        mix[k] += y;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Master FX on the summed mix.
+//
+// Reverb: mono Freeverb (Jezar's public-domain design): 8 parallel damped
+// combs into 4 series allpasses. ~50 KB of delay lines, in internal RAM if it
+// fits. The amount sets both wet level and room size.
+//
+// Bitcrush: sample-and-hold (rate reduction) + quantizer (bit reduction).
+// ---------------------------------------------------------------------------
+#define REVERB_COMBS        8
+#define REVERB_ALLPASSES    4
+#define REVERB_INPUT_GAIN   0.015f      // Freeverb's fixed input gain (keeps the combs in range)
+#define REVERB_DAMP         0.2f        // high-frequency damping in the combs (Freeverb damp 0.5)
+#define REVERB_ALLPASS_FB   0.5f
+#define REVERB_MAX_WET      1.2f        // wet gain at amount 1 (dry stays at 1)
+#define REVERB_ROOM_MIN     0.5f        // room size at a small amount ...
+#define REVERB_ROOM_MAX     0.85f       // ... and at full: longer tail as you turn it up
+#define CRUSH_MIN_BITS      4.0f
+#define CRUSH_MAX_DOWNSAMPLE 24.0f
+
+static const uint16_t COMB_LEN[REVERB_COMBS] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
+static const uint16_t ALLPASS_LEN[REVERB_ALLPASSES] = { 556, 441, 341, 225 };
+
+typedef struct { float *buf; uint16_t len, idx; float store; } comb_t;
+typedef struct { float *buf; uint16_t len, idx; } allpass_t;
+
+static comb_t s_comb[REVERB_COMBS];
+static allpass_t s_allpass[REVERB_ALLPASSES];
+static float *s_reverb_mem;                 // all delay lines, one allocation
+static size_t s_reverb_mem_len;             // floats
+static volatile float s_crush_amt, s_reverb_amt;
+
+static void reverb_alloc(void)
+{
+    size_t n = 0;
+    for (int i = 0; i < REVERB_COMBS; i++) n += COMB_LEN[i];
+    for (int i = 0; i < REVERB_ALLPASSES; i++) n += ALLPASS_LEN[i];
+    s_reverb_mem = heap_caps_calloc(n, sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!s_reverb_mem) {
+        s_reverb_mem = heap_caps_calloc(n, sizeof(float), MALLOC_CAP_SPIRAM);
+        ESP_LOGW(TAG, "Reverb delay lines in PSRAM (internal RAM short)");
+    }
+    if (!s_reverb_mem) {
+        ESP_LOGE(TAG, "No memory for reverb - reverb disabled");
+        return;
+    }
+    s_reverb_mem_len = n;
+    float *p = s_reverb_mem;
+    for (int i = 0; i < REVERB_COMBS; i++) {
+        s_comb[i] = (comb_t){ p, COMB_LEN[i], 0, 0.0f };
+        p += COMB_LEN[i];
+    }
+    for (int i = 0; i < REVERB_ALLPASSES; i++) {
+        s_allpass[i] = (allpass_t){ p, ALLPASS_LEN[i], 0 };
+        p += ALLPASS_LEN[i];
+    }
+}
+
+static void reverb_clear(void)
+{
+    if (s_reverb_mem) {
+        memset(s_reverb_mem, 0, s_reverb_mem_len * sizeof(float));
+        for (int i = 0; i < REVERB_COMBS; i++) {
+            s_comb[i].store = 0.0f;
+        }
+    }
+}
+
+// One sample in, wet signal out (no dry).
+static inline float reverb_run(float x, float feedback)
+{
+    float in = x * REVERB_INPUT_GAIN;
+    float out = 0.0f;
+    for (int i = 0; i < REVERB_COMBS; i++) {
+        comb_t *c = &s_comb[i];
+        float y = c->buf[c->idx];
+        c->store = y * (1.0f - REVERB_DAMP) + c->store * REVERB_DAMP;
+        c->buf[c->idx] = in + c->store * feedback;
+        if (++c->idx >= c->len) c->idx = 0;
+        out += y;
+    }
+    for (int i = 0; i < REVERB_ALLPASSES; i++) {
+        allpass_t *a = &s_allpass[i];
+        float b = a->buf[a->idx];
+        a->buf[a->idx] = out + b * REVERB_ALLPASS_FB;
+        if (++a->idx >= a->len) a->idx = 0;
+        out = b - out;
+    }
+    return out;
 }
 
 static void start_voice(const trigger_t *t)
@@ -279,14 +476,24 @@ static void start_voice(const trigger_t *t)
     v->data = s_samples[t->slot].data;
     v->len = s_samples[t->slot].len;
     v->pos = 0;
-    v->gain = (int32_t)t->gain + 1;
+    v->gain = ((int32_t)t->gain + 1) / 256.0f;
+    v->bus = t->bus;
     v->active = true;
 }
 
 static void mixer_task(void *arg)
 {
-    static int32_t acc[DMA_FRAME_NUM];
+    static float bus_in[AUDIO_NUM_BUSES][DMA_FRAME_NUM];
+    static float mix[DMA_FRAME_NUM];
     static int16_t out[DMA_FRAME_NUM * 2];      // interleaved L/R
+    int32_t master = s_master;                  // gain at the end of the last block
+    float wet = 0.0f;                           // reverb wet gain at the end of the last block
+    bool reverb_live = false;                   // delay lines hold a tail that must keep running
+    float hold = 0.0f, hold_phase = 1.0f;       // bitcrush sample-and-hold
+
+    for (int b = 0; b < AUDIO_NUM_BUSES; b++) {
+        s_bus[b].p.bypass = true;
+    }
 
     while (1) {
         trigger_t t;
@@ -294,11 +501,33 @@ static void mixer_task(void *arg)
             start_voice(&t);
         }
 
-        memset(acc, 0, sizeof(acc));
+        if (s_fx_dirty) {                       // new FX settings from audio_set_bus_fx()
+            taskENTER_CRITICAL(&s_fx_lock);
+            uint32_t dirty = s_fx_dirty;
+            s_fx_dirty = 0;
+            for (int b = 0; b < AUDIO_NUM_BUSES; b++) {
+                if (dirty & (1u << b)) {
+                    s_bus[b].p = s_fx_pending[b];
+                }
+            }
+            taskEXIT_CRITICAL(&s_fx_lock);
+        }
+
+        // Voices -> their bus (or straight to the mix when dry / bus bypassed).
+        memset(mix, 0, sizeof(mix));
+        uint32_t fed = 0;                       // buses that got audio this block
         for (int i = 0; i < AUDIO_NUM_VOICES; i++) {
             voice_t *v = &s_voices[i];
             if (!v->active) {
                 continue;
+            }
+            float *dst = mix;
+            if (v->bus >= 0 && !s_bus[v->bus].p.bypass) {
+                dst = bus_in[v->bus];
+                if (!(fed & (1u << v->bus))) {
+                    memset(dst, 0, sizeof(bus_in[0]));
+                    fed |= 1u << v->bus;
+                }
             }
             uint32_t n = v->len - v->pos;
             if (n > DMA_FRAME_NUM) {
@@ -306,7 +535,7 @@ static void mixer_task(void *arg)
             }
             const int16_t *src = v->data + v->pos;
             for (uint32_t k = 0; k < n; k++) {
-                acc[k] += src[k] * v->gain;
+                dst[k] += src[k] * v->gain;
             }
             v->pos += n;
             if (v->pos >= v->len) {
@@ -314,12 +543,63 @@ static void mixer_task(void *arg)
             }
         }
 
+        // FX buses -> mix.
+        for (int b = 0; b < AUDIO_NUM_BUSES; b++) {
+            bus_t *bus = &s_bus[b];
+            if (fed & (1u << b)) {
+                bus->tail = BUS_TAIL_BLOCKS;
+            } else if (bus->tail > 0 && !bus->p.bypass) {
+                bus->tail--;
+                memset(bus_in[b], 0, sizeof(bus_in[0]));     // ring out on silence
+            } else {
+                memset(bus->st, 0, sizeof(bus->st));        // idle: start clean next time
+                bus->tail = 0;
+                continue;
+            }
+            bus_process(bus, bus_in[b], mix);
+        }
+
+        // Master chain: reverb -> bitcrush -> volume. Wet level and volume are
+        // ramped linearly across the block (no zipper noise when a slider moves).
+        float rv = s_reverb_amt;
+        float wet_target = s_reverb_mem ? rv * REVERB_MAX_WET : 0.0f;
+        float feedback = (REVERB_ROOM_MIN + (REVERB_ROOM_MAX - REVERB_ROOM_MIN) * rv) * 0.28f + 0.7f;
+        bool do_reverb = wet_target > 0.0f || wet > 0.0f;
+        if (do_reverb) {
+            reverb_live = true;
+        } else if (reverb_live) {
+            reverb_clear();                     // turned off: drop the tail so it can't resurface later
+            reverb_live = false;
+        }
+
+        float cr = s_crush_amt;
+        bool do_crush = cr > 0.0f;
+        float crush_step = powf(2.0f, (16.0f - CRUSH_MIN_BITS) * cr);            // quantizer step, PCM units
+        float hold_inc = 1.0f / (1.0f + (CRUSH_MAX_DOWNSAMPLE - 1.0f) * cr * cr); // gentle at first
+
+        int32_t target = s_master;
         for (int k = 0; k < DMA_FRAME_NUM; k++) {
-            int32_t s = acc[k] >> 8;
+            float frac = (k + 1) / (float)DMA_FRAME_NUM;
+            float x = mix[k];
+            if (do_reverb) {
+                x += reverb_run(x, feedback) * (wet + (wet_target - wet) * frac);
+            }
+            if (do_crush) {
+                hold_phase += hold_inc;
+                if (hold_phase >= 1.0f) {
+                    hold_phase -= 1.0f;
+                    hold = roundf(x / crush_step) * crush_step;
+                }
+                x = hold;
+            }
+            float g = (master + (target - master) * frac) / 256.0f;
+            float s = x * g;
             if (s > INT16_MAX) s = INT16_MAX;       // hard clip when many voices stack up
             if (s < INT16_MIN) s = INT16_MIN;
             out[2 * k] = out[2 * k + 1] = (int16_t)s;
         }
+        master = target;
+        wet = wet_target;
 
         // Blocks until a DMA buffer frees up -> this paces the loop to real time.
         size_t written;
@@ -370,6 +650,7 @@ esp_err_t audio_init(void)
         return ret;
     }
 
+    reverb_alloc();
     s_triggers = xQueueCreate(TRIGGER_QUEUE_LEN, sizeof(trigger_t));
     if (!s_triggers ||
         xTaskCreatePinnedToCore(mixer_task, "mixer", 4096, NULL, MIXER_TASK_PRIO, NULL, MIXER_TASK_CORE) != pdPASS) {
@@ -383,15 +664,59 @@ esp_err_t audio_init(void)
     return ESP_OK;
 }
 
-void audio_trigger(int slot, uint8_t gain)
+void audio_play(int slot, uint8_t gain, int bus)
 {
     if (!s_triggers || slot < 0) {
         return;
     }
-    trigger_t t = { .slot = (uint8_t)slot, .gain = gain };
+    trigger_t t = {
+        .slot = (uint8_t)slot,
+        .gain = gain,
+        .bus = (int8_t)((bus >= 0 && bus < AUDIO_NUM_BUSES) ? bus : -1),
+    };
     if (xQueueSend(s_triggers, &t, 0) != pdTRUE) {
         s_dropped = s_dropped + 1;
     }
+}
+
+void audio_trigger(int slot, uint8_t gain)
+{
+    audio_play(slot, gain, -1);
+}
+
+static float clamp_db(float db)
+{
+    return db > AUDIO_EQ_MAX_DB ? AUDIO_EQ_MAX_DB : db < -AUDIO_EQ_MAX_DB ? -AUDIO_EQ_MAX_DB : db;
+}
+
+void audio_set_bus_fx(int bus, float low_db, float mid_db, float high_db, float drive)
+{
+    if (bus < 0 || bus >= AUDIO_NUM_BUSES) {
+        return;
+    }
+    fx_params_t p;
+    p.eq[0] = biquad_design(0, EQ_LOW_HZ, 0, clamp_db(low_db));
+    p.eq[1] = biquad_design(1, EQ_MID_HZ, EQ_MID_Q, clamp_db(mid_db));
+    p.eq[2] = biquad_design(2, EQ_HIGH_HZ, 0, clamp_db(high_db));
+    drive = drive < 0 ? 0 : drive > 1 ? 1 : drive;
+    p.drive = powf(SAT_MAX_DRIVE, drive);           // 0 -> 1 (off), 1 -> SAT_MAX_DRIVE
+    p.sat_norm = p.drive > 1.0f ? 1.0f / soft_clip(p.drive) : 1.0f;
+    p.bypass = true;
+    for (int f = 0; f < 3; f++) {
+        if (p.eq[f].b0 != 1.0f || p.eq[f].b1 != 0.0f || p.eq[f].b2 != 0.0f) {
+            p.bypass = false;
+        }
+    }
+    if (p.drive > 1.001f) {
+        p.bypass = false;
+    } else {
+        p.drive = 1.0f;
+    }
+
+    taskENTER_CRITICAL(&s_fx_lock);
+    s_fx_pending[bus] = p;
+    s_fx_dirty |= 1u << bus;
+    taskEXIT_CRITICAL(&s_fx_lock);
 }
 
 uint32_t audio_underruns(void)
@@ -404,6 +729,17 @@ uint32_t audio_dropped_triggers(void)
     return s_dropped;
 }
 
+void audio_set_volume(uint8_t volume)
+{
+    s_master = volume + (volume >> 7);      // 0..255 -> 0..256 (255 = unity)
+}
+
+void audio_set_master_fx(float crush, float reverb)
+{
+    s_crush_amt = crush < 0 ? 0 : crush > 1 ? 1 : crush;
+    s_reverb_amt = reverb < 0 ? 0 : reverb > 1 ? 1 : reverb;
+}
+
 #else  // no I2S pins on this board
 
 esp_err_t audio_init(void)
@@ -412,10 +748,26 @@ esp_err_t audio_init(void)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
+void audio_play(int slot, uint8_t gain, int bus)
+{
+    (void)slot;
+    (void)gain;
+    (void)bus;
+}
+
 void audio_trigger(int slot, uint8_t gain)
 {
     (void)slot;
     (void)gain;
+}
+
+void audio_set_bus_fx(int bus, float low_db, float mid_db, float high_db, float drive)
+{
+    (void)bus;
+    (void)low_db;
+    (void)mid_db;
+    (void)high_db;
+    (void)drive;
 }
 
 uint32_t audio_underruns(void)
@@ -426,6 +778,17 @@ uint32_t audio_underruns(void)
 uint32_t audio_dropped_triggers(void)
 {
     return 0;
+}
+
+void audio_set_volume(uint8_t volume)
+{
+    (void)volume;
+}
+
+void audio_set_master_fx(float crush, float reverb)
+{
+    (void)crush;
+    (void)reverb;
 }
 
 #endif

@@ -32,11 +32,14 @@ extern "C" {
  */
 typedef void (*panel_button_cb_t)(int button, bool pressed);
 
+/** Called from the panel task when switch `sw` settles on a new position (0-7). Same rules as above. */
+typedef void (*panel_switch_cb_t)(int sw, int pos);
+
 /** Bring up the external bus and open every device io_map.h refers to. */
 esp_err_t panel_init(void);
 
-/** Start polling. `cb` may be NULL. */
-esp_err_t panel_start(panel_button_cb_t cb);
+/** Start polling. Either callback may be NULL. */
+esp_err_t panel_start(panel_button_cb_t button_cb, panel_switch_cb_t switch_cb);
 
 /** Bit i = LED i+1 on. Applied by the panel task within one poll (2 ms). */
 void panel_set_leds(uint16_t mask);

@@ -67,6 +67,18 @@ void audio_trigger(int slot, uint8_t gain);
 void audio_set_bus_fx(int bus, float low_db, float mid_db, float high_db, float drive);
 
 /**
+ * 3-band EQ on the whole mix (same bands and range as the per-bus EQ), in dB.
+ * Sits after the reverb, before the bitcrush. All zero = bypass. Safe from any task.
+ */
+void audio_set_master_eq(float low_db, float mid_db, float high_db);
+
+/**
+ * Saturation on the whole mix, drive 0-1 (0 = clean), same curve as the
+ * per-bus drive. Sits after the master EQ, before the bitcrush. Safe from any task.
+ */
+void audio_set_master_drive(float drive);
+
+/**
  * Master volume 0-255 (255 = full, the default). Applied to the final mix and
  * ramped over one audio block, so moving it doesn't click. Safe from any task.
  */
@@ -75,7 +87,7 @@ void audio_set_volume(uint8_t volume);
 /**
  * Whole-mix FX, each 0-1 (0 = off): `crush` lowers bit depth (16 -> 4 bits)
  * and sample rate (down to ~1/24) together; `reverb` sets how wet and how long
- * the hall reverb is. Chain: sounds -> reverb -> bitcrush -> volume.
+ * the hall reverb is. Chain: sounds -> reverb -> master EQ -> saturation -> bitcrush -> volume.
  * Safe from any task.
  */
 void audio_set_master_fx(float crush, float reverb);

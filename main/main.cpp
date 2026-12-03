@@ -439,8 +439,8 @@ static int pad_to_step(int pad, int bar)
 
 // Sliders: 1 = master volume, 2 = bitcrush (whole mix), 3 = tempo,
 // 4 = reverb (whole mix).
-// Pots: per-sound FX for the selected sound: 1 = low EQ, 2 = mid EQ,
-// 3 = high EQ, 4 = saturation drive. Each sound keeps its own settings.
+// Pots, all on the whole mix: 1 = low EQ, 2 = mid EQ, 3 = high EQ,
+// 4 = saturation drive.
 // Read by a low-priority task; a small deadband keeps ADC noise from nudging
 // anything while it's untouched.
 #define SLIDER_VOLUME       0       // panel analog index: sliders 0-3, pots 4-7
@@ -464,10 +464,10 @@ static volatile int s_volume_pct = 100;     // for the screen
 static volatile int s_crush_pct = 0;
 static volatile int s_reverb_pct = 0;
 
-// Per-sound FX, as pot positions in per mille: EQ 500 = flat, drive 0 = clean.
-// Written only by controls_task; the UI reads it (a torn read just redraws next tick).
+// Mix FX as pot positions in per mille: EQ 500 = flat, drive 0 = clean.
+// Written only by controls_task; the UI reads them (a torn read just redraws next tick).
 enum { FX_LOW, FX_MID, FX_HIGH, FX_DRIVE };
-static int16_t s_fx[NUM_PADS][NUM_FX_POTS];
+static int16_t s_mix_fx[NUM_FX_POTS] = { 500, 500, 500, 0 };
 static volatile uint32_t s_fx_version;      // bumped on every FX change, for the UI
 
 static float eq_db(int permille)
@@ -480,19 +480,15 @@ static float eq_db(int permille)
     return off * AUDIO_EQ_MAX_DB / (500 - EQ_CENTER_SNAP);
 }
 
-static void fx_apply(int sound)
+static void mix_fx_apply(void)
 {
-    const int16_t *f = s_fx[sound];
-    audio_set_bus_fx(sound, eq_db(f[FX_LOW]), eq_db(f[FX_MID]), eq_db(f[FX_HIGH]), f[FX_DRIVE] / 1000.0f);
+    audio_set_master_eq(eq_db(s_mix_fx[FX_LOW]), eq_db(s_mix_fx[FX_MID]), eq_db(s_mix_fx[FX_HIGH]));
+    audio_set_master_drive(s_mix_fx[FX_DRIVE] / 1000.0f);
 }
 
 static void fx_init(void)
 {
-    for (int p = 0; p < NUM_PADS; p++) {
-        s_fx[p][FX_LOW] = s_fx[p][FX_MID] = s_fx[p][FX_HIGH] = 500;
-        s_fx[p][FX_DRIVE] = 0;
-        fx_apply(p);
-    }
+    mix_fx_apply();         // the per-sound FX buses stay bypassed: all FX are on the mix
 }
 
 // True when slider value `v` should replace `used`: moved past the deadband,
@@ -509,16 +505,12 @@ static void controls_task(void *arg)
     int used_volume = -100, used_tempo = -100, used_crush = -100, used_reverb = -100;
     int used_pot[NUM_FX_POTS] = { -100, -100, -100, -100 };     // -100 = not read yet
     for (;;) {
-        // Pots set the selected sound's FX, but only once they move: switching
-        // sounds keeps each sound's settings until a pot is actually turned.
-        int sound = s_sound;
+        // Pots act on the whole mix, from where they sit at boot.
         for (int i = 0; i < NUM_FX_POTS; i++) {
             int p = panel_analog_permille(POT_FIRST + i);
-            if (p >= 0 && used_pot[i] == -100) {
-                used_pot[i] = p;            // first reading after boot: just note where it sits
-            } else if (slider_moved(p, used_pot[i])) {
-                s_fx[sound][i] = (int16_t)p;
-                fx_apply(sound);
+            if (slider_moved(p, used_pot[i])) {
+                s_mix_fx[i] = (int16_t)p;
+                mix_fx_apply();
                 s_fx_version = s_fx_version + 1;
                 used_pot[i] = p;
             }
@@ -663,7 +655,7 @@ static void on_switch(int sw, int pos)
 //   hint for this mode
 //   BAR 1 / BEAT 1  ...                       <- group labels follow the bar knob
 //   [][][][]      [][][][]      [][][][]      [][][][]   <- the 16 notes the pads edit, playhead outlined
-//   LOW +3dB   MID 0dB   HIGH -6dB   DRIVE 40%       <- the chosen sound's FX (pots 1-4)
+//   MIX  LOW +3  MID 0  HIGH -6 dB    DRIVE 40%      <- mix EQ + saturation (pots 1-4)
 // ---------------------------------------------------------------------------
 #define STEP_W          16
 #define STEP_H          26
@@ -791,7 +783,6 @@ static void drum_ui_timer_cb(lv_timer_t *timer)
     static int shown_mode = -1, shown_sound = -1, shown_bpm = -1, shown_playing = -1, shown_paused = -1;
     static int shown_volume = -1;
     static uint32_t shown_fx_version = UINT32_MAX;
-    static int shown_fx_sound = -1;
     static int shown_view = -2, shown_full = -1, shown_partial = -1, shown_cursor = -2, shown_ratchet = -1;
     static int shown_loop = -2;
     static uint32_t shown_names = UINT32_MAX;
@@ -892,18 +883,16 @@ static void drum_ui_timer_cb(lv_timer_t *timer)
     }
 
     uint32_t fx_version = s_fx_version;
-    if (s_fx_label && (fx_version != shown_fx_version || sound != shown_fx_sound)) {
-        const int16_t *f = s_fx[sound];
+    if (s_fx_label && fx_version != shown_fx_version) {
         char db[3][8];
         for (int i = 0; i < 3; i++) {
-            int v = (int)lroundf(eq_db(f[i]));
+            int v = (int)lroundf(eq_db(s_mix_fx[i]));
             snprintf(db[i], sizeof(db[i]), v ? "%+d" : "0", v);
         }
-        lv_label_set_text_fmt(s_fx_label, "LOW %sdB    MID %sdB    HIGH %sdB    DRIVE %d%%",
-                              db[0], db[1], db[2], (f[FX_DRIVE] + 5) / 10);
+        lv_label_set_text_fmt(s_fx_label, "MIX  LOW %s  MID %s  HIGH %s dB    DRIVE %d%%",
+                              db[0], db[1], db[2], (s_mix_fx[FX_DRIVE] + 5) / 10);
         lv_obj_align(s_fx_label, LV_ALIGN_BOTTOM_MID, 0, -6);
         shown_fx_version = fx_version;
-        shown_fx_sound = sound;
     }
 
     if (playing != shown_playing || paused != shown_paused || bpm != shown_bpm || volume != shown_volume) {

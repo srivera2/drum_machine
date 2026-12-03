@@ -309,6 +309,11 @@ typedef struct {
 static bus_t s_bus[AUDIO_NUM_BUSES];                // mixer task only
 static fx_params_t s_fx_pending[AUDIO_NUM_BUSES];   // written by audio_set_bus_fx
 static volatile uint32_t s_fx_dirty;                // bit per bus with new params
+// Master EQ: written by audio_set_master_eq (under s_fx_lock), picked up by the mixer.
+static biquad_t s_master_eq_pending[3];
+static volatile bool s_master_eq_dirty;
+// Master saturation: input gain into the clipper (1 = off) and its output normaliser.
+static float s_master_drive_pending = 1.0f, s_master_sat_norm_pending = 1.0f;
 static portMUX_TYPE s_fx_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static biquad_t biquad_identity(void)
@@ -504,6 +509,10 @@ static void mixer_task(void *arg)
     int32_t master = s_master;                  // gain at the end of the last block
     float wet = 0.0f;                           // reverb wet gain at the end of the last block
     bool reverb_live = false;                   // delay lines hold a tail that must keep running
+    biquad_t master_eq[3] = { biquad_identity(), biquad_identity(), biquad_identity() };
+    biquad_state_t master_eq_st[3] = {};
+    bool master_eq_on = false;
+    float master_drive = 1.0f, master_sat_norm = 1.0f;
     float hold = 0.0f, hold_phase = 1.0f;       // bitcrush sample-and-hold
 
     for (int b = 0; b < AUDIO_NUM_BUSES; b++) {
@@ -535,6 +544,22 @@ static void mixer_task(void *arg)
                 }
             }
             taskEXIT_CRITICAL(&s_fx_lock);
+        }
+        if (s_master_eq_dirty) {
+            taskENTER_CRITICAL(&s_fx_lock);
+            memcpy(master_eq, s_master_eq_pending, sizeof(master_eq));
+            master_drive = s_master_drive_pending;
+            master_sat_norm = s_master_sat_norm_pending;
+            s_master_eq_dirty = false;
+            taskEXIT_CRITICAL(&s_fx_lock);
+            bool on = false;
+            for (int f = 0; f < 3; f++) {
+                on |= master_eq[f].b0 != 1.0f || master_eq[f].b1 != 0.0f || master_eq[f].b2 != 0.0f;
+            }
+            if (!on) {
+                memset(master_eq_st, 0, sizeof(master_eq_st));   // flat again: start clean next time
+            }
+            master_eq_on = on;
         }
 
         // Voices -> their bus (or straight to the mix when dry / bus bypassed).
@@ -583,7 +608,7 @@ static void mixer_task(void *arg)
             bus_process(bus, bus_in[b], mix);
         }
 
-        // Master chain: reverb -> bitcrush -> volume. Wet level and volume are
+        // Master chain: reverb -> EQ -> saturation -> bitcrush -> volume. Wet level and volume are
         // ramped linearly across the block (no zipper noise when a slider moves).
         float rv = s_reverb_amt;
         float wet_target = s_reverb_mem ? rv * REVERB_MAX_WET : 0.0f;
@@ -607,6 +632,14 @@ static void mixer_task(void *arg)
             float x = mix[k];
             if (do_reverb) {
                 x += reverb_run(x, feedback) * (wet + (wet_target - wet) * frac);
+            }
+            if (master_eq_on) {
+                for (int f = 0; f < 3; f++) {
+                    x = biquad_run(&master_eq[f], &master_eq_st[f], x);
+                }
+            }
+            if (master_drive > 1.0f) {
+                x = soft_clip(x * (master_drive / PCM_FULL_SCALE)) * master_sat_norm * PCM_FULL_SCALE;
             }
             if (do_crush) {
                 hold_phase += hold_inc;
@@ -767,6 +800,34 @@ void audio_set_bus_fx(int bus, float low_db, float mid_db, float high_db, float 
     taskEXIT_CRITICAL(&s_fx_lock);
 }
 
+void audio_set_master_eq(float low_db, float mid_db, float high_db)
+{
+    biquad_t eq[3] = {
+        biquad_design(0, EQ_LOW_HZ, 0, clamp_db(low_db)),
+        biquad_design(1, EQ_MID_HZ, EQ_MID_Q, clamp_db(mid_db)),
+        biquad_design(2, EQ_HIGH_HZ, 0, clamp_db(high_db)),
+    };
+    taskENTER_CRITICAL(&s_fx_lock);
+    memcpy(s_master_eq_pending, eq, sizeof(eq));
+    s_master_eq_dirty = true;
+    taskEXIT_CRITICAL(&s_fx_lock);
+}
+
+void audio_set_master_drive(float drive)
+{
+    drive = drive < 0 ? 0 : drive > 1 ? 1 : drive;
+    float d = powf(SAT_MAX_DRIVE, drive);           // 0 -> 1 (off), 1 -> SAT_MAX_DRIVE
+    if (d <= 1.001f) {
+        d = 1.0f;
+    }
+    float norm = d > 1.0f ? 1.0f / soft_clip(d) : 1.0f;
+    taskENTER_CRITICAL(&s_fx_lock);
+    s_master_drive_pending = d;
+    s_master_sat_norm_pending = norm;
+    s_master_eq_dirty = true;                       // picked up with the EQ
+    taskEXIT_CRITICAL(&s_fx_lock);
+}
+
 uint32_t audio_underruns(void)
 {
     return s_underruns;
@@ -838,6 +899,18 @@ uint32_t audio_dropped_triggers(void)
 void audio_set_volume(uint8_t volume)
 {
     (void)volume;
+}
+
+void audio_set_master_eq(float low_db, float mid_db, float high_db)
+{
+    (void)low_db;
+    (void)mid_db;
+    (void)high_db;
+}
+
+void audio_set_master_drive(float drive)
+{
+    (void)drive;
 }
 
 void audio_set_master_fx(float crush, float reverb)

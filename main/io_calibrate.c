@@ -623,6 +623,15 @@ static void emit_map(FILE *f)
     emit_analog(f, "IO_POTS", s_pots, NUM_POTS);
 }
 
+/** Print the map to the console, framed so it can be cut out of a monitor log. */
+static void print_map(void)
+{
+    printf("\n----- BEGIN io_map.h -----\n");
+    emit_map(stdout);
+    printf("----- END io_map.h -----\n");
+    fflush(stdout);
+}
+
 // ---------------------------------------------------------------------------
 // Live test: button N lights LED N, switch and analog changes print.
 // ---------------------------------------------------------------------------
@@ -645,7 +654,9 @@ static void live_test(void)
 {
     printf("\n==== LIVE TEST ====\n"
            "Press button N -> LED N lights. Function buttons, switches and sliders/pots print below.\n"
+           "Type p to print io_map.h again.\n"
            "Reset the board to leave (turn CONFIG_DRUM_IO_CALIBRATION off for normal startup).\n\n");
+    key_flush();
 
     uint32_t prev_buttons = 0, prev_func = 0;
     int prev_switch[2] = { -2, -2 };
@@ -657,6 +668,10 @@ static void live_test(void)
     int analog_ms = 0;
 
     for (;;) {
+        if (tolower(key_get(0)) == 'p') {
+            print_map();
+        }
+
         uint16_t in[MAX_EXP];
         if (read_all(in)) {
             uint32_t down = 0, func = 0;
@@ -794,9 +809,7 @@ static void calib_task(void *arg)
         calibrate_leds();
     }
 
-    printf("\n----- BEGIN io_map.h -----\n");
-    emit_map(stdout);
-    printf("----- END io_map.h -----\n");
+    print_map();
 
     if (sd_card_is_mounted()) {
         FILE *f = fopen(MAP_FILE, "w");
@@ -808,7 +821,7 @@ static void calib_task(void *arg)
             printf("Could not write %s\n", MAP_FILE);
         }
     } else {
-        printf("No SD card mounted - copy the block above into main/io_map.h\n");
+        printf("No SD card mounted - copy the block above into main/io_map.h (type p in the live test to reprint it)\n");
     }
 
     live_test();

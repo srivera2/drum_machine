@@ -65,6 +65,7 @@ static ana_t s_ana[PANEL_NUM_ANALOG];
 static panel_button_cb_t s_cb;
 static panel_switch_cb_t s_sw_cb;
 static volatile uint16_t s_led_mask;
+static volatile uint32_t s_flash_req;      // (request count << 8) | led; a new value starts a flash
 static volatile uint32_t s_held;
 static volatile int8_t s_sw_pos[PANEL_NUM_SWITCHES] = { -1, -1 };
 static volatile int16_t s_ana_permille[PANEL_NUM_ANALOG];
@@ -215,9 +216,27 @@ static void poll_task(void *arg)
     uint16_t leds_applied = 0;
     bool first = true;
     TickType_t last_wake = xTaskGetTickCount();
+    uint32_t flash_seen = 0;
+    uint16_t flash_bit = 0;                     // LED being flashed, 0 = none
+    int64_t flash_start = 0;
 
     for (;;) {
+        uint32_t req = s_flash_req;
+        if (req != flash_seen) {
+            flash_seen = req;
+            flash_bit = (uint16_t)(1u << (req & 0xFF));
+            flash_start = esp_timer_get_time();
+        }
         uint16_t leds = s_led_mask;
+        if (flash_bit) {
+            // toggled, back, toggled, then done: 3 equal phases
+            int phase = (int)((esp_timer_get_time() - flash_start) / (PANEL_FLASH_MS * 1000));
+            if (phase >= 3) {
+                flash_bit = 0;
+            } else if (phase != 1) {
+                leds ^= flash_bit;
+            }
+        }
         if (first || leds != leds_applied) {
             apply_leds(leds, first);
             leds_applied = leds;
@@ -310,6 +329,13 @@ esp_err_t panel_start(panel_button_cb_t button_cb, panel_switch_cb_t switch_cb)
 void panel_set_leds(uint16_t mask)
 {
     s_led_mask = mask;
+}
+
+void panel_flash_led(int led)
+{
+    if (led >= 0 && led < PANEL_NUM_LEDS) {
+        s_flash_req = ((s_flash_req >> 8) + 1) << 8 | (uint32_t)led;
+    }
 }
 
 uint32_t panel_held(void)

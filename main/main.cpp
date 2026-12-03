@@ -144,7 +144,8 @@ extern "C" {
 //   Accessory 1  sound select: a pad picks (and previews) the sound to edit
 //   Accessory 2  sequencer:    a pad toggles that step for the chosen sound
 //   Accessory 3  live:         pads play their sounds over the running sequence
-//   Accessory 4  play / stop
+//   Accessory 4  play / stop; hold 3 s to clear the whole arrangement
+// Switch B picks one of 8 sound banks (themed kits loaded from the SD card).
 // ---------------------------------------------------------------------------
 #define NUM_PADS        PANEL_NUM_PADS
 #define PAD_GAIN        255
@@ -156,12 +157,54 @@ enum app_mode_t { MODE_SOUND_SELECT, MODE_SEQUENCER, MODE_LIVE, NUM_MODES };
 static volatile int s_mode = MODE_SEQUENCER;
 static volatile int s_sound = 0;            // selected sound = the sequencer track being edited
 
-// Sounds: a random batch of WAVs from SAMPLE_DIR, one per pad.
+// Sounds: 8 banks (switch B) of themed kits from the Alesis SR-16 sample set
+// on the SD card. Files are named "NNN NAME.wav" and picked by number, so
+// the folder layout doesn't matter. Every bank keeps the same pad roles, so a
+// pattern still makes sense after switching banks:
+//    1 kick      2 snare     3 closed hat   4 open hat
+//    5 clap      6 rim/side  7 hi tom       8 mid tom
+//    9 low tom  10 crash    11 ride        12 shaker/tambourine
+//   13 cowbell  14 perc 1   15 perc 2      16 FX / extra
+// Only one bank fits in PSRAM, so turning the switch reloads the pads in the
+// background, in pad order, while the beat keeps playing.
 #define SAMPLE_DIR          SD_MOUNT_POINT "/SR-16"
 #define SAMPLE_SCAN_DEPTH   3       // how many levels of subfolders to search
-static int s_pad_slot[NUM_PADS];            // audio slot per pad, -1 = none
-static std::string s_pad_name[NUM_PADS];    // sample name per pad
-static int s_kit_loaded = 0;
+#define BANK_SWITCH         1       // switch B
+#define NUM_BANKS           8
+#define MAX_SAMPLE_NUM      999
+
+struct kit_t {
+    const char *name;
+    uint16_t num[NUM_PADS];         // SR-16 sample number per pad role
+};
+static const kit_t KITS[NUM_BANKS] = {
+    { "Studio",  {   1,  51, 109, 121, 222, 105, 140, 141, 142, 135, 128, 192, 209, 196, 197, 217 } },
+    { "Room",    {  13,  56, 113, 123, 223,  87, 150, 151, 152, 134, 130, 193, 208, 205, 214, 226 } },
+    { "Hall",    {  12,  58, 116, 122, 222, 106, 155, 156, 157, 136, 131, 225, 210, 203, 207, 224 } },
+    { "Electro", {  33,  93, 112, 123, 222,  88, 173, 174, 175, 138, 132, 193, 212, 231, 233, 124 } },
+    { "Hip-hop", {  24,  82, 114, 121, 223, 108, 165, 166, 167, 137, 129, 192, 211, 213, 217, 232 } },
+    { "Rock",    {  26,  78, 110, 123, 222,  80, 160, 161, 162, 134, 129, 225, 208, 200, 201, 233 } },
+    { "Flange",  {  49,  73, 115, 119, 222, 107, 189, 190, 191, 139, 133, 219, 221, 125, 127, 231 } },
+    { "Latin",   {   9,  85, 111, 122, 223, 105, 196, 194, 197, 135, 132, 193, 209, 203, 205, 228 } },
+};
+
+static std::vector<std::string> s_sample_path;  // by SR-16 number; "" = not on the card
+
+// Pad state, written only by the loader task.
+static volatile int s_pad_slot[NUM_PADS];   // audio slot per pad, -1 = none
+static char s_pad_name[NUM_PADS][24];       // sample name per pad
+static volatile uint32_t s_names_version;   // bumped when the pads' sounds change, for the UI
+static volatile int s_kit_loaded = 0;       // pads with a sound
+
+// What each audio slot holds (loader task only): SR-16 number, 0 = free.
+// Slots not on a pad are the next bank, staged while the current one plays.
+static int s_slot_num[AUDIO_MAX_SAMPLES];
+static char s_slot_name[AUDIO_MAX_SAMPLES][24];
+
+static volatile int s_bank_target = -1;     // bank the switch asks for (-1 = not read yet)
+static volatile int s_bank = -1;            // bank being loaded / on the pads
+static volatile int s_bank_progress = 0;    // sounds ready for s_bank (NUM_PADS = on the pads)
+static TaskHandle_t s_loader_task;
 
 static bool is_wav_name(const char *name)
 {
@@ -193,14 +236,22 @@ static void find_wavs(const std::string &dir, int depth, std::vector<std::string
     closedir(d);
 }
 
-// Pick random WAVs from SAMPLE_DIR and load one per pad. Files the loader
-// rejects (too long, odd format) are skipped. If the folder has fewer usable
-// files than pads, they're repeated across the remaining pads.
-static void load_random_kit(void)
+// Index every "NNN NAME.wav" under SAMPLE_DIR by its number.
+static void index_samples(void)
 {
     std::vector<std::string> files;
     find_wavs(SAMPLE_DIR, SAMPLE_SCAN_DEPTH, files);
-    ESP_LOGI(TAG, "Found %u WAV file(s) under %s", (unsigned)files.size(), SAMPLE_DIR);
+    s_sample_path.assign(MAX_SAMPLE_NUM + 1, std::string());
+    int indexed = 0;
+    for (const std::string &path : files) {
+        const char *base = path.c_str() + path.find_last_of('/') + 1;
+        int num = atoi(base);
+        if (num > 0 && num <= MAX_SAMPLE_NUM && s_sample_path[num].empty()) {
+            s_sample_path[num] = path;
+            indexed++;
+        }
+    }
+    ESP_LOGI(TAG, "Found %u WAV file(s) under %s, %d numbered", (unsigned)files.size(), SAMPLE_DIR, indexed);
     if (files.empty()) {
         // Show what *is* there, so a misnamed folder or file layout is obvious.
         const char *dirs[] = {SD_MOUNT_POINT, SAMPLE_DIR};
@@ -218,38 +269,151 @@ static void load_random_kit(void)
             closedir(d);
         }
     }
+}
 
-    for (size_t i = files.size(); i > 1; i--) {     // Fisher-Yates shuffle, hardware RNG
-        std::swap(files[i - 1], files[esp_random() % i]);
-    }
-
-    int loaded = 0;
-    for (const std::string &path : files) {
-        if (loaded == NUM_PADS) {
-            break;
+static int slot_holding(int num)
+{
+    for (int i = 0; i < AUDIO_MAX_SAMPLES; i++) {
+        if (s_slot_num[i] == num) {
+            return i;
         }
-        int slot = audio_load_wav(path.c_str());
-        if (slot < 0) {
+    }
+    return -1;
+}
+
+static bool on_a_pad(int slot)
+{
+    for (int p = 0; p < NUM_PADS; p++) {
+        if (s_pad_slot[p] == slot) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void free_slot(int slot)
+{
+    audio_unload(slot);                 // cuts it if still ringing, then frees it
+    s_slot_num[slot] = 0;
+}
+
+// Free staged sounds that neither the pads nor bank `bank` need.
+static void drop_unneeded(int bank)
+{
+    for (int i = 0; i < AUDIO_MAX_SAMPLES; i++) {
+        if (!s_slot_num[i] || on_a_pad(i)) {
             continue;
         }
-        std::string name = path.substr(path.find_last_of('/') + 1);
-        name = name.substr(0, name.size() - 4);     // drop ".wav"
-        s_pad_slot[loaded] = slot;
-        s_pad_name[loaded] = name;
-        ESP_LOGI(TAG, "Pad %d -> %s", loaded + 1, path.c_str() + strlen(SAMPLE_DIR) + 1);
-        loaded++;
+        bool needed = false;
+        for (int p = 0; p < NUM_PADS; p++) {
+            needed |= KITS[bank].num[p] == s_slot_num[i];
+        }
+        if (!needed) {
+            free_slot(i);
+        }
     }
+}
 
-    for (int p = loaded; loaded > 0 && p < NUM_PADS; p++) {
-        s_pad_slot[p] = s_pad_slot[p % loaded];
-        s_pad_name[p] = s_pad_name[p % loaded];
+// Load sample `num` into a spare slot (without touching the pads). -1 on failure.
+static int load_sample(int num)
+{
+    const std::string &path = s_sample_path[num];
+    if (path.empty()) {
+        ESP_LOGW(TAG, "Sample %03d not on the card", num);
+        return -1;
     }
+    int slot = audio_load_wav(path.c_str());
+    if (slot < 0) {
+        return -1;
+    }
+    std::string name = path.substr(path.find_last_of('/') + 1);
+    name = name.substr(0, name.size() - 4);         // drop ".wav"
+    strlcpy(s_slot_name[slot], name.c_str(), sizeof(s_slot_name[slot]));
+    s_slot_num[slot] = num;
+    return slot;
+}
+
+// Put `want` on the pads all at once (-1 = that pad keeps its sound), then
+// free the sounds no pad uses any more.
+static void swap_pads(const int *want)
+{
+    int old[NUM_PADS], slots[NUM_PADS], loaded = 0;
     for (int p = 0; p < NUM_PADS; p++) {
-        seq_set_slot(p, s_pad_slot[p]);             // sequencer track N plays pad N's sound
+        old[p] = s_pad_slot[p];
+        slots[p] = want[p] >= 0 ? want[p] : old[p];
+        loaded += slots[p] >= 0;
+    }
+    seq_set_slots(slots);                           // the sequencer switches between two steps
+    for (int p = 0; p < NUM_PADS; p++) {
+        s_pad_slot[p] = slots[p];                   // live pads
+        if (slots[p] >= 0) {
+            strlcpy(s_pad_name[p], s_slot_name[slots[p]], sizeof(s_pad_name[p]));
+        }
     }
     s_kit_loaded = loaded;
-    ESP_LOGI(TAG, "Kit: %d sample(s) loaded, %u KB PSRAM free", loaded,
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+    s_names_version = s_names_version + 1;
+    for (int p = 0; p < NUM_PADS; p++) {
+        if (old[p] >= 0 && !on_a_pad(old[p]) && s_slot_num[old[p]]) {
+            free_slot(old[p]);
+        }
+    }
+}
+
+// Loads whatever bank the switch asks for into spare slots while the current
+// bank keeps playing, then swaps all 16 pads at once. A switch move mid-load
+// starts on the new bank straight away, keeping anything already loaded that
+// it shares. If PSRAM can't hold both banks, it swaps in what it has so far
+// (freeing old sounds) and carries on: that bank then arrives in two steps.
+static void bank_loader_task(void *arg)
+{
+    (void)arg;
+    // Give the panel a moment to read switch B; unwired or unread = bank 1.
+    for (int i = 0; i < 20 && s_bank_target < 0; i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (s_bank_target < 0) {
+        s_bank_target = 0;
+    }
+    for (;;) {
+        int bank = s_bank_target;
+        if (bank == s_bank && s_bank_progress == NUM_PADS) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+        s_bank = bank;
+        s_bank_progress = 0;
+        drop_unneeded(bank);                        // staged sounds from a bank we turned past
+
+        int want[NUM_PADS];
+        int pad = 0;
+        for (; pad < NUM_PADS && s_bank_target == bank; pad++) {
+            int num = KITS[bank].num[pad];
+            int slot = slot_holding(num);           // already loaded (kits share some sounds)
+            if (slot < 0) {
+                slot = load_sample(num);
+            }
+            if (slot < 0 && !s_sample_path[num].empty()) {
+                // Out of memory or slots with both banks in: swap in what's
+                // ready so the old sounds can go, then try again.
+                ESP_LOGW(TAG, "Bank %d: no room for both banks, swapping in %d pad(s) early", bank + 1, pad);
+                int part[NUM_PADS];
+                for (int p = 0; p < NUM_PADS; p++) {
+                    part[p] = p < pad ? want[p] : -1;
+                }
+                swap_pads(part);
+                slot = load_sample(num);
+            }
+            want[pad] = slot;                       // -1: the pad keeps its old sound
+            s_bank_progress = pad + 1 < NUM_PADS ? pad + 1 : NUM_PADS - 1;   // full only once swapped
+        }
+        if (pad < NUM_PADS) {
+            continue;                               // switch moved: start on the new target
+        }
+        swap_pads(want);
+        s_bank_progress = NUM_PADS;
+        ESP_LOGI(TAG, "Bank %d (%s) on the pads, %u KB PSRAM free", bank + 1, KITS[bank].name,
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+    }
 }
 
 // The bar knob (8-position switch A) picks what the 16 pads/LEDs edit:
@@ -290,6 +454,11 @@ static int pad_to_step(int pad, int bar)
 #define CONTROLS_PERIOD_MS  20
 #define TEMPO_MIN_BPM       60      // slider bottom
 #define TEMPO_MAX_BPM       180     // slider top (middle = 120)
+
+// Hold Accessory 4 this long to clear the whole arrangement.
+#define CLEAR_HOLD_MS       3000
+static volatile int64_t s_stop_down_us;     // when Accessory 4 went down, 0 = not armed
+static volatile bool s_stop_was_playing;    // transport before that press
 
 static volatile int s_volume_pct = 100;     // for the screen
 static volatile int s_crush_pct = 0;
@@ -333,6 +502,8 @@ static bool slider_moved(int v, int used)
     return v >= 0 && v != used && (abs(v - used) >= SLIDER_DEADBAND || v == 0 || v == 1000);
 }
 
+static uint16_t leds_for_mode(void);
+
 static void controls_task(void *arg)
 {
     int used_volume = -100, used_tempo = -100, used_crush = -100, used_reverb = -100;
@@ -371,6 +542,21 @@ static void controls_task(void *arg)
             s_crush_pct = used_crush > 0 ? (used_crush + 5) / 10 : 0;
             s_reverb_pct = used_reverb > 0 ? (used_reverb + 5) / 10 : 0;
         }
+        // Accessory 4 held long enough: wipe the arrangement and put the
+        // transport back the way it was before the press toggled it.
+        int64_t down = s_stop_down_us;
+        if (down) {
+            if (!(panel_held() & (1u << PANEL_FUNC(3)))) {
+                s_stop_down_us = 0;
+            } else if (esp_timer_get_time() - down >= CLEAR_HOLD_MS * 1000LL) {
+                s_stop_down_us = 0;
+                seq_clear_all();
+                seq_set_playing(s_stop_was_playing);
+                panel_set_leds(leds_for_mode());
+                ESP_LOGI(TAG, "Arrangement cleared");
+            }
+        }
+
         int t = panel_analog_permille(SLIDER_TEMPO);
         if (slider_moved(t, used_tempo)) {
             seq_set_bpm(TEMPO_MIN_BPM + (t * (TEMPO_MAX_BPM - TEMPO_MIN_BPM) + 500) / 1000);
@@ -395,6 +581,25 @@ static uint16_t leds_for_mode(void)
     }
 }
 
+// Sequencer task, every 16th. Double-flash the LED under the playhead: in the
+// phrase view one LED per beat, so only on the beat's first 16th; zoomed into
+// a bar, every 16th of that bar. Not in sound select, where the one lit LED
+// marks the chosen sound.
+static void on_step(int step)
+{
+    if (s_mode == MODE_SOUND_SELECT) {
+        return;
+    }
+    int bar = view_bar();
+    if (bar == VIEW_PHRASE) {
+        if (step % SEQ_STEPS_PER_BEAT == 0) {
+            panel_flash_led(step / SEQ_STEPS_PER_BEAT);
+        }
+    } else if (step / SEQ_STEPS_PER_BAR == bar) {
+        panel_flash_led(step % SEQ_STEPS_PER_BAR);
+    }
+}
+
 // Panel task, every debounced press/release. Sound goes out first: that's the
 // latency that matters. Must not block (no LVGL, no logging).
 static void on_button(int b, bool pressed)
@@ -406,32 +611,46 @@ static void on_button(int b, bool pressed)
             s_sound = b;
             break;
         case MODE_SEQUENCER:
-            seq_toggle_step(s_sound, pad_to_step(b, view_bar()));
+            // Holding Accessory 2 (Sequencer) while tapping a step ratchets it.
+            if (panel_held() & (1u << PANEL_FUNC(1))) {
+                seq_toggle_ratchet(s_sound, pad_to_step(b, view_bar()));
+            } else {
+                seq_toggle_step(s_sound, pad_to_step(b, view_bar()));
+            }
             break;
         case MODE_LIVE:
-            audio_play(s_pad_slot[b], PAD_GAIN, b);  // on top of the sequence, which keeps running
+            audio_play(s_pad_slot[b], PAD_GAIN, b);  // played over the sequence, never recorded into it
             break;
         }
     } else if (pressed) {
-        // Sound select pauses the beat in place; leaving it resumes from there.
+        // Switching modes never touches playback: the beat keeps running in
+        // every mode, looping whatever the bar knob selects.
         switch (b - NUM_PADS) {
-        case 0: s_mode = MODE_SOUND_SELECT; seq_set_paused(true); break;
-        case 1: s_mode = MODE_SEQUENCER; seq_set_paused(false); break;
-        case 2: s_mode = MODE_LIVE; seq_set_paused(false); break;
-        case 3: seq_set_playing(!seq_is_playing()); break;
+        case 0: s_mode = MODE_SOUND_SELECT; break;
+        case 1: s_mode = MODE_SEQUENCER; break;
+        case 2: s_mode = MODE_LIVE; break;
+        case 3:
+            s_stop_was_playing = seq_is_playing();
+            s_stop_down_us = esp_timer_get_time();  // controls_task clears if it's held 3 s
+            seq_set_playing(!s_stop_was_playing);
+            break;
         }
     }
     panel_set_leds(leds_for_mode());
 }
 
 // Panel task, when a switch settles on a new position: the bar knob changes
-// which bars play and what the LEDs show.
+// which bars play and what the LEDs show; switch B picks the sound bank.
 static void on_switch(int sw, int pos)
 {
-    (void)pos;
     if (sw == BAR_KNOB) {
         seq_set_loop_bar(view_bar());
         panel_set_leds(leds_for_mode());
+    } else if (sw == BANK_SWITCH && pos >= 0 && pos < NUM_BANKS) {
+        s_bank_target = pos;
+        if (s_loader_task) {
+            xTaskNotifyGive(s_loader_task);
+        }
     }
 }
 
@@ -453,6 +672,7 @@ static void on_switch(int sw, int pos)
 #define GRID_Y          112
 #define GRID_CELLS      NUM_PADS
 #define COL_PARTIAL(c)  lv_color_mix(c, lv_color_black(), LV_OPA_40)   // beat with only off-beat 16ths
+#define COL_RATCHET(c)  lv_color_mix(lv_color_white(), c, LV_OPA_60)   // ratcheted step: paler
 #define COL_STEP_OFF    lv_palette_darken(LV_PALETTE_GREY, 4)
 #define COL_DIM_TEXT    lv_palette_main(LV_PALETTE_GREY)
 
@@ -461,7 +681,7 @@ static const struct {
     const char *hint;
     lv_palette_t color;
 } MODE_INFO[NUM_MODES] = {
-    { "SOUND SELECT", "Pick a sound with a pad. Beat paused",     LV_PALETTE_ORANGE },
+    { "SOUND SELECT", "Pick a sound with a pad",                  LV_PALETTE_ORANGE },
     { "SEQUENCER",    "",                                         LV_PALETTE_CYAN },   // hint depends on the view
     { "LIVE",         "Play the pads over the running beat",      LV_PALETTE_PINK },
 };
@@ -572,7 +792,10 @@ static void drum_ui_timer_cb(lv_timer_t *timer)
     static int shown_volume = -1;
     static uint32_t shown_fx_version = UINT32_MAX;
     static int shown_fx_sound = -1;
-    static int shown_view = -2, shown_full = -1, shown_partial = -1, shown_cursor = -2;
+    static int shown_view = -2, shown_full = -1, shown_partial = -1, shown_cursor = -2, shown_ratchet = -1;
+    static int shown_loop = -2;
+    static uint32_t shown_names = UINT32_MAX;
+    static int shown_bank = -2, shown_progress = -1;
 
     int mode = s_mode;
     int sound = s_sound;
@@ -586,14 +809,16 @@ static void drum_ui_timer_cb(lv_timer_t *timer)
 
     // What the 16 cells show: full = note on, partial = (phrase view) only
     // off-beat 16ths in that beat, cursor = cell under the playhead.
-    int full, partial, cursor;
+    int full, partial, cursor, ratchet;
     if (bar == VIEW_PHRASE) {
         full = seq_beats(sound);
         partial = seq_beats_any(sound) & ~full;
+        ratchet = seq_beats_ratchets(sound);
         cursor = step >= 0 ? step / SEQ_STEPS_PER_BEAT : -1;
     } else {
         full = seq_bar(sound, bar);
         partial = 0;
+        ratchet = seq_bar_ratchets(sound, bar);
         cursor = (step >= 0 && step / SEQ_STEPS_PER_BAR == bar) ? step % SEQ_STEPS_PER_BAR : -1;
     }
 
@@ -613,29 +838,47 @@ static void drum_ui_timer_cb(lv_timer_t *timer)
             lv_label_set_text_fmt(s_hint_label, "Pads = 16th notes in bar %d. Knob 1 = all bars", bar + 1);
         }
     }
-    if (view_changed) {
-        if (bar == VIEW_PHRASE) {
+    int loop = seq_loop_bar();                  // what plays: differs from the view in live mode
+    if (loop != shown_loop) {
+        if (loop < 0) {
             lv_label_set_text(s_view_label, "ALL 4 BARS");
         } else {
-            lv_label_set_text_fmt(s_view_label, LV_SYMBOL_LOOP " BAR %d", bar + 1);
+            lv_label_set_text_fmt(s_view_label, LV_SYMBOL_LOOP " BAR %d", loop + 1);
         }
         lv_obj_align(s_view_label, LV_ALIGN_TOP_RIGHT, -8, 38);
+        shown_loop = loop;
+    }
+    if (view_changed) {
         for (int g = 0; g < 4; g++) {
             lv_label_set_text_fmt(s_group_label[g], bar == VIEW_PHRASE ? "BAR %d" : "BEAT %d", g + 1);
         }
         shown_view = bar;
     }
 
-    if (sound != shown_sound) {
-        lv_label_set_text_fmt(s_sound_num_label, "SOUND %d", sound + 1);
+    int bank = s_bank, progress = s_bank_progress;
+    uint32_t names = s_names_version;
+    if (sound != shown_sound || bank != shown_bank || progress != shown_progress) {
+        if (bank < 0) {
+            lv_label_set_text_fmt(s_sound_num_label, "SOUND %d", sound + 1);
+        } else if (progress < NUM_PADS) {
+            lv_label_set_text_fmt(s_sound_num_label, "SOUND %d   BANK %d %s %d/%d",
+                                  sound + 1, bank + 1, KITS[bank].name, progress, NUM_PADS);
+        } else {
+            lv_label_set_text_fmt(s_sound_num_label, "SOUND %d   BANK %d %s", sound + 1, bank + 1, KITS[bank].name);
+        }
+        shown_bank = bank;
+        shown_progress = progress;
+    }
+    if (sound != shown_sound || names != shown_names) {
         if (s_kit_loaded) {
             lv_obj_set_style_text_color(s_sound_name_label, lv_color_white(), 0);
-            lv_label_set_text(s_sound_name_label, s_pad_name[sound].c_str());
+            lv_label_set_text(s_sound_name_label, s_pad_name[sound]);
         } else {
             lv_obj_set_style_text_color(s_sound_name_label, lv_palette_main(LV_PALETTE_RED), 0);
             lv_label_set_text(s_sound_name_label, "No samples loaded");
         }
         shown_sound = sound;
+        shown_names = names;
     }
 
     static int shown_crush = -1, shown_reverb = -1;
@@ -676,15 +919,19 @@ static void drum_ui_timer_cb(lv_timer_t *timer)
         shown_volume = volume;
     }
 
-    if (mode_changed || full != shown_full || partial != shown_partial || cursor != shown_cursor) {
+    if (mode_changed || full != shown_full || partial != shown_partial || cursor != shown_cursor ||
+        ratchet != shown_ratchet) {
         for (int i = 0; i < GRID_CELLS; i++) {
-            lv_color_t c = (full & (1 << i)) ? accent : (partial & (1 << i)) ? COL_PARTIAL(accent) : COL_STEP_OFF;
+            lv_color_t c = (ratchet & (1 << i)) ? COL_RATCHET(accent)
+                           : (full & (1 << i)) ? accent
+                           : (partial & (1 << i)) ? COL_PARTIAL(accent) : COL_STEP_OFF;
             lv_obj_set_style_bg_color(s_step_cell[i], c, 0);
             lv_obj_set_style_border_width(s_step_cell[i], i == cursor ? 2 : 0, 0);
         }
         shown_full = full;
         shown_partial = partial;
         shown_cursor = cursor;
+        shown_ratchet = ratchet;
     }
 }
 
@@ -720,8 +967,9 @@ extern "C" void app_main(void)
     for (int p = 0; p < NUM_PADS; p++) {
         s_pad_slot[p] = -1;
     }
-    if (audio_init() == ESP_OK && sd_card_is_mounted()) {
-        load_random_kit();
+    bool can_load = audio_init() == ESP_OK && sd_card_is_mounted();
+    if (can_load) {
+        index_samples();        // the bank loader starts once the panel can report switch B
     }
 
     ESP_LOGI(TAG, "------ Initialize FRONT PANEL (expanders, ADCs).");
@@ -836,7 +1084,11 @@ extern "C" void app_main(void)
     panel_set_leds(leds_for_mode());
     if (panel_result == ESP_OK) {
         panel_start(on_button, on_switch);
-        xTaskCreate(controls_task, "controls", 3072, NULL, 3, NULL);
+        seq_set_step_cb(on_step);
+        xTaskCreate(controls_task, "controls", 4096, NULL, 3, NULL);
+    }
+    if (can_load) {
+        xTaskCreate(bank_loader_task, "banks", 6144, NULL, 2, &s_loader_task);
     }
     seq_set_playing(true);      // the beat runs from boot; Accessory 4 stops/starts it
 

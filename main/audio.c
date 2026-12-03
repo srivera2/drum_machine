@@ -21,12 +21,23 @@ static const char *TAG = "audio";
 // Sample bank (shared by loader and mixer)
 // ---------------------------------------------------------------------------
 typedef struct {
-    int16_t *data;      // mono, AUDIO_SAMPLE_RATE, in PSRAM
+    int16_t *data;      // mono, AUDIO_SAMPLE_RATE, in PSRAM; NULL = free slot
     uint32_t len;       // frames
 } sample_t;
 
+// A slot is published by storing `data` last (release) and read by loading
+// `data` first (acquire), so a non-NULL data always comes with its own len.
 static sample_t s_samples[AUDIO_MAX_SAMPLES];
-static volatile int s_num_samples = 0;
+
+static int free_slot(void)
+{
+    for (int i = 0; i < AUDIO_MAX_SAMPLES; i++) {
+        if (!__atomic_load_n(&s_samples[i].data, __ATOMIC_ACQUIRE)) {
+            return i;
+        }
+    }
+    return -1;
+}
 
 // ---------------------------------------------------------------------------
 // WAV loader
@@ -73,7 +84,7 @@ static int32_t decode_one(const uint8_t *p, int format, int bits)
 
 int audio_load_wav(const char *path)
 {
-    if (s_num_samples >= AUDIO_MAX_SAMPLES) {
+    if (free_slot() < 0) {
         ESP_LOGE(TAG, "No free sample slots");
         return -ESP_ERR_NO_MEM;
     }
@@ -203,10 +214,9 @@ int audio_load_wav(const char *path)
         mono = NULL;                // ownership moves to the sample bank
     }
 
-    int slot = s_num_samples;
-    s_samples[slot].data = final;
+    int slot = free_slot();
     s_samples[slot].len = out_frames;
-    s_num_samples = slot + 1;       // publish last, so the mixer never sees a half-filled slot
+    __atomic_store_n(&s_samples[slot].data, final, __ATOMIC_RELEASE);   // publish last
     ESP_LOGI(TAG, "Loaded %s -> slot %d (%d-bit %s, %d ch, %lu Hz, %lu ms)", path, slot,
              bits, format == WAV_FMT_FLOAT ? "float" : "int", channels, (unsigned long)rate,
              (unsigned long)(out_frames * 1000ULL / AUDIO_SAMPLE_RATE));
@@ -255,6 +265,9 @@ static i2s_chan_handle_t s_tx = NULL;
 static QueueHandle_t s_triggers = NULL;
 static voice_t s_voices[AUDIO_NUM_VOICES];     // touched only by the mixer task
 static volatile uint32_t s_underruns = 0;
+// audio_unload() -> mixer: cut voices playing `s_kill_data`, then ack.
+static const int16_t *volatile s_kill_data;
+static volatile uint32_t s_kill_req, s_kill_ack;
 static volatile uint32_t s_dropped = 0;
 static volatile int32_t s_master = 256;         // Q8 master gain target, 0..256
 
@@ -459,8 +472,10 @@ static inline float reverb_run(float x, float feedback)
 
 static void start_voice(const trigger_t *t)
 {
-    if (t->slot >= s_num_samples) {
-        return;
+    const int16_t *data = t->slot < AUDIO_MAX_SAMPLES
+                          ? __atomic_load_n(&s_samples[t->slot].data, __ATOMIC_ACQUIRE) : NULL;
+    if (!data) {
+        return;                             // free slot, or unloaded after it was queued
     }
     // Free voice, else steal the one that has played the longest.
     voice_t *v = NULL;
@@ -473,7 +488,7 @@ static void start_voice(const trigger_t *t)
             v = &s_voices[i];
         }
     }
-    v->data = s_samples[t->slot].data;
+    v->data = data;
     v->len = s_samples[t->slot].len;
     v->pos = 0;
     v->gain = ((int32_t)t->gain + 1) / 256.0f;
@@ -499,6 +514,15 @@ static void mixer_task(void *arg)
         trigger_t t;
         while (xQueueReceive(s_triggers, &t, 0) == pdTRUE) {
             start_voice(&t);
+        }
+        uint32_t kill = __atomic_load_n(&s_kill_req, __ATOMIC_ACQUIRE);
+        if (kill != s_kill_ack) {
+            for (int i = 0; i < AUDIO_NUM_VOICES; i++) {
+                if (s_voices[i].active && s_voices[i].data == s_kill_data) {
+                    s_voices[i].active = false;
+                }
+            }
+            __atomic_store_n(&s_kill_ack, kill, __ATOMIC_RELEASE);
         }
 
         if (s_fx_dirty) {                       // new FX settings from audio_set_bus_fx()
@@ -684,6 +708,30 @@ void audio_trigger(int slot, uint8_t gain)
     audio_play(slot, gain, -1);
 }
 
+void audio_unload(int slot)
+{
+    if (slot < 0 || slot >= AUDIO_MAX_SAMPLES) {
+        return;
+    }
+    int16_t *data = __atomic_exchange_n(&s_samples[slot].data, NULL, __ATOMIC_ACQ_REL);
+    if (!data) {
+        return;
+    }
+    // From here no new voice can start on it; ask the mixer to cut the ones
+    // already playing and wait for it to say so before freeing.
+    s_kill_data = data;
+    uint32_t req = s_kill_req + 1;
+    __atomic_store_n(&s_kill_req, req, __ATOMIC_RELEASE);
+    for (int i = 0; i < 100 && __atomic_load_n(&s_kill_ack, __ATOMIC_ACQUIRE) != req; i++) {
+        vTaskDelay(1);
+    }
+    if (__atomic_load_n(&s_kill_ack, __ATOMIC_ACQUIRE) != req) {
+        ESP_LOGE(TAG, "Mixer didn't release slot %d; leaking it rather than freeing in use", slot);
+        return;
+    }
+    free(data);
+}
+
 static float clamp_db(float db)
 {
     return db > AUDIO_EQ_MAX_DB ? AUDIO_EQ_MAX_DB : db < -AUDIO_EQ_MAX_DB ? -AUDIO_EQ_MAX_DB : db;
@@ -741,6 +789,13 @@ void audio_set_master_fx(float crush, float reverb)
 }
 
 #else  // no I2S pins on this board
+
+void audio_unload(int slot)
+{
+    if (slot >= 0 && slot < AUDIO_MAX_SAMPLES) {
+        free(__atomic_exchange_n(&s_samples[slot].data, NULL, __ATOMIC_ACQ_REL));
+    }
+}
 
 esp_err_t audio_init(void)
 {

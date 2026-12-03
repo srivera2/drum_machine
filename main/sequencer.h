@@ -28,6 +28,7 @@ extern "C" {
 #define SEQ_DEFAULT_BPM     120
 #define SEQ_MIN_BPM         30
 #define SEQ_MAX_BPM         300
+#define SEQ_RATCHET_HITS    3                           // a ratcheted step fires this many even hits
 
 /** Start the clock task (stopped). */
 void seq_init(void);
@@ -35,8 +36,30 @@ void seq_init(void);
 /** Audio slot a track plays (-1 = silent). */
 void seq_set_slot(int track, int slot);
 
+/**
+ * Set every track's slot in one go (SEQ_TRACKS entries). A step never sees a
+ * mix of old and new slots: it plays either all old sounds or all new ones.
+ */
+void seq_set_slots(const int *slots);
+
 /** Flip one 16th-note step (0-63) of one track; returns the new state. */
 bool seq_toggle_step(int track, int step);
+
+/**
+ * Flip a step's ratchet (SEQ_RATCHET_HITS quick hits inside the step instead
+ * of one). Ratcheting a step that is off also turns it on; turning a step off
+ * with seq_toggle_step() drops its ratchet. Returns the new ratchet state.
+ */
+bool seq_toggle_ratchet(int track, int step);
+
+/** Ratcheted 16ths of one bar (0-3), bit n = 16th n ratcheted. */
+uint16_t seq_bar_ratchets(int track, int bar);
+
+/** Quarter-note view: bit n = the 16th on beat n is ratcheted. */
+uint16_t seq_beats_ratchets(int track);
+
+/** Wipe every step and ratchet of every track. Sounds, tempo and transport are untouched. */
+void seq_clear_all(void);
 
 /** The 16 sixteenth notes of one bar (0-3), bit n = 16th n on. */
 uint16_t seq_bar(int track, int bar);
@@ -68,6 +91,13 @@ int seq_loop_bar(void);
 
 /** 16th-note step being played (0-63; held while paused), -1 while stopped. */
 int seq_current_step(void);
+
+/**
+ * Called from the sequencer task each time a step (0-63) starts playing, right
+ * after its sounds are triggered. Runs at high priority: keep it short, never block.
+ */
+typedef void (*seq_step_cb_t)(int step);
+void seq_set_step_cb(seq_step_cb_t cb);
 
 /** Tempo in quarter notes per minute; takes effect from the next step. */
 void seq_set_bpm(int bpm);

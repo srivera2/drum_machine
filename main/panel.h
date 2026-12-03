@@ -44,6 +44,15 @@ esp_err_t panel_start(panel_button_cb_t button_cb, panel_switch_cb_t switch_cb);
 /** Bit i = LED i+1 on. Applied by the panel task within one poll (2 ms). */
 void panel_set_leds(uint16_t mask);
 
+/**
+ * Flash LED `led` (0-15) twice quickly on top of the panel_set_leds() mask:
+ * it toggles for PANEL_FLASH_MS, returns for PANEL_FLASH_MS, toggles again.
+ * A lit LED blinks off, an unlit one blinks on. A new flash replaces one in progress.
+ * Safe from any task; never blocks.
+ */
+#define PANEL_FLASH_MS      25
+void panel_flash_led(int led);
+
 /** Debounced held buttons, bit = button index. */
 uint32_t panel_held(void);
 

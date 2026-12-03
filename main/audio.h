@@ -33,12 +33,19 @@ extern "C" {
 esp_err_t audio_init(void);
 
 /**
- * Load a WAV file into the next free slot.
+ * Load a WAV file into a free slot (one freed by audio_unload() is reused).
+ * Call from one task at a time; it blocks on the SD card for a few hundred ms.
  * Accepts PCM 16/24/32-bit int or 32-bit float, mono or stereo, any sample
  * rate (resampled to AUDIO_SAMPLE_RATE on load).
  * Returns the slot (>= 0), or a negative esp_err_t on failure.
  */
 int audio_load_wav(const char *path);
+
+/**
+ * Free a slot: any voice still playing it is cut first, so its memory can
+ * go. Blocks for about one mixer block (~2 ms). Not from the mixer or an ISR.
+ */
+void audio_unload(int slot);
 
 /**
  * Start playing a slot through FX bus `bus` (0..AUDIO_NUM_BUSES-1), or dry

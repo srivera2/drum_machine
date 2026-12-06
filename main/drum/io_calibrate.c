@@ -821,7 +821,7 @@ static void calib_task(void *arg)
             printf("Could not write %s\n", MAP_FILE);
         }
     } else {
-        printf("No SD card mounted - copy the block above into main/io_map.h (type p in the live test to reprint it)\n");
+        printf("No SD card mounted - copy the block above into main/drum/io_map.h (type p in the live test to reprint it)\n");
     }
 
     live_test();

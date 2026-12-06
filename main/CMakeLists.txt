@@ -1,24 +1,8 @@
-idf_component_register(SRCS
-    "main.cpp"
-    "i2c_driver.c"
-    "amoled_driver.c"
-    "initSequence.c"
-    "power_driver.cpp"
-    "display_s3.c"
-    "touch_driver.cpp"
-    "display_s3_pro.c"
-    "display_s3_qt.c"
-    "display_esp32.c"
-    "display_long.c"
-    "display_hmi.c"
-    "display_rgb.cpp"
-    "display_watch_s3.c"
-    "sd_card.c"
-    "pcf8575.c"
-    "ext_i2c.c"
-    "ads1115.c"
-    "audio.c"
-    "io_calibrate.c"
-    "panel.c"
-    "sequencer.c"
-    INCLUDE_DIRS ".")
+# main/            startup + LVGL glue (main.cpp)
+# main/display/    LilyGo display example code (board pins, LCD/AMOLED/touch/PMU drivers)
+# main/drum/       drum machine: app, sequencer, audio engine, I/O calibration
+# main/drum/hardware/  front-panel and SD card drivers
+# main/tests/      standalone test programs, not built
+idf_component_register(
+    SRC_DIRS "." "display" "drum" "drum/hardware"
+    INCLUDE_DIRS "." "display" "drum" "drum/hardware")

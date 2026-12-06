@@ -232,7 +232,7 @@
 // GPIO43/44 are the UART0 pins - free because the console runs over USB-Serial-JTAG.
 #define BOARD_EXP_SDA        (43)
 #define BOARD_EXP_SCL        (44)
-// Device addresses and pin assignments come from main/io_map.h (io_calibrate).
+// Device addresses and pin assignments come from main/drum/io_map.h (io_calibrate).
 
 // I2S audio out (e.g. MAX98357A: BCLK, LRC, DIN)
 #define BOARD_I2S_BCLK       (16)

@@ -15,7 +15,7 @@
 #if __has_include("io_map.h")
 #include "io_map.h"
 #else
-#error "main/io_map.h is missing: copy it from the calibration run (/sdcard/io_map.h)"
+#error "main/drum/io_map.h is missing: copy it from the calibration run (/sdcard/io_map.h)"
 #endif
 
 static const char *TAG = "panel";
